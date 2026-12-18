@@ -1,0 +1,24 @@
+# Unfiltered runs contain generated responses.
+*.jsonl
+!results/ref1.jsonl
+!results/off1.jsonl
+!results/on1.jsonl
+!results/cache1.jsonl
+!results/tree1.jsonl
+!results/retain1.jsonl
+!results/control1.jsonl
+!results/retain1-checks.jsonl
+!results/control1-checks.jsonl
+runs/
+*.log
+*.gguf
+*.safetensors
+*.bin
+*.o
+*.so*
+*.a
+*.env
+.env*
+.venv/
+__pycache__/
+*.py[cod]
