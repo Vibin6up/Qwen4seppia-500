@@ -5,6 +5,10 @@ a time. All clients start together. The same requests are sent whatever N is, so
 can be compared: the aggregate rate is all completion tokens over the wall window from the first send to
 the last reply, and the per-reply rates are bench2's. Laps repeat the set with other seeds for a longer
 window. A full queue (HTTP 503) is retried after a second and counted.
+
+--levels 1,2,4,8 runs several levels one after another against the same server, each into its own file
+beside OUTPUT (name-c1.jsonl, name-c2.jsonl, ...), in the order given. Level k uses laps k, k+1, ... so no
+level repeats another level's seeds; the prompts repeat, and each row records its cached prompt tokens.
 """
 import argparse
 import copy
@@ -19,11 +23,11 @@ import bench2
 CHAT = ("timed", "fresh")
 
 
-def tasks(laps=1):
+def tasks(laps=1, first=0):
     """The chat requests of the full suite, lap by lap. Later laps shift the seed, so no request repeats."""
     chats = [t for t in bench.schedule("full") if t[0] in CHAT]
     out = []
-    for lap in range(laps):
+    for lap in range(first, first + laps):
         for stage, name, body, expected in chats:
             body = copy.deepcopy(body)
             if lap and "seed" in body:
@@ -80,7 +84,7 @@ def one(port, task, zero, retries, timeout, start_at=None):
     return row
 
 
-def drive(port, clients, laps, out, start_at=None, retries=30, timeout=600):
+def drive(port, clients, laps, out, start_at=None, retries=30, timeout=600, first=0):
     """Run one level and return its rows in completion order. `out` gets one JSON line per reply."""
     zero = start_at if start_at is not None else time.monotonic() + 0.2
     rows, lock = [], threading.Lock()
@@ -93,7 +97,7 @@ def drive(port, clients, laps, out, start_at=None, retries=30, timeout=600):
                 rows.append(row)
                 print(json.dumps(row), file=out, flush=True)
 
-    threads = [threading.Thread(target=client, args=(i, part)) for i, part in enumerate(share(tasks(laps), clients))]
+    threads = [threading.Thread(target=client, args=(i, part)) for i, part in enumerate(share(tasks(laps, first), clients))]
     for thread in threads:
         thread.start()
     for thread in threads:
@@ -106,19 +110,29 @@ def main(argv=None):
     cli.add_argument("output", type=Path, help="New JSON lines file outside any Git tree")
     cli.add_argument("--port", type=int, required=True)
     cli.add_argument("--clients", type=int, default=1)
+    cli.add_argument("--levels", help="Comma-separated client counts to run in this order, in place of --clients")
     cli.add_argument("--laps", type=int, default=1, help="Send the 60 chats this many times, with other seeds")
     cli.add_argument("--start-at", type=float, help="CLOCK_MONOTONIC second at which every client sends first")
     cli.add_argument("--retries", type=int, default=30, help="Retries of one request while the queue is full")
     cli.add_argument("--timeout", type=float, default=600)
     args = cli.parse_args(argv)
-    if not 1 <= args.clients <= 64 or args.laps < 1:
-        cli.error("Use 1 to 64 clients and at least one lap")
+    try:
+        levels = [int(x) for x in args.levels.split(",")] if args.levels else [args.clients]
+    except ValueError:
+        cli.error("--levels takes whole numbers such as 1,2,4,8")
+    if not all(1 <= n <= 64 for n in levels) or args.laps < 1 or len(set(levels)) != len(levels):
+        cli.error("Use 1 to 64 clients, each level once, and at least one lap")
     args.output.parent.mkdir(exist_ok=True, parents=True)
-    with args.output.open("x") as out:
-        rows = drive(args.port, args.clients, args.laps, out, args.start_at, args.retries, args.timeout)
-    result = summary(rows, args.clients)
-    print(json.dumps(result, indent=1))
-    return 1 if result["errors"] else 0
+    errors = 0
+    for k, clients in enumerate(levels):
+        path = args.output.with_name(f"{args.output.stem}-c{clients}{args.output.suffix}") if args.levels else args.output
+        with path.open("x") as out:
+            rows = drive(args.port, clients, args.laps, out, args.start_at if k == 0 else None, args.retries,
+                         args.timeout, first=k * args.laps)
+        result = summary(rows, clients)
+        print(json.dumps(result, indent=1), flush=True)
+        errors += result["errors"]
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":

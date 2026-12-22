@@ -95,6 +95,19 @@ class Ladder(unittest.TestCase):
         self.assertEqual(ladder.summary(rows, 2)["retries"], 2)
         self.assertGreaterEqual(max(r["end"] - r["start"] for r in rows), 1)    # the wait is inside the window
 
+    def test_levels_get_their_own_files_and_seeds(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "run.jsonl"
+            self.assertEqual(ladder.main([str(path), "--port", str(self.port), "--levels", "4,1"]), 0)
+            files = sorted(p.name for p in Path(folder).iterdir())
+            four = [json.loads(line) for line in (Path(folder) / "run-c4.jsonl").read_text().splitlines()]
+            one = [json.loads(line) for line in (Path(folder) / "run-c1.jsonl").read_text().splitlines()]
+        self.assertEqual(files, ["run-c1.jsonl", "run-c4.jsonl"])
+        self.assertEqual(({r["client"] for r in four}, {r["client"] for r in one}), ({0, 1, 2, 3}, {0}))
+        self.assertEqual(len({r["request_sha"] for r in four + one}), 120)      # no request sent twice
+        self.assertEqual({r["name"].split(":")[0] for r in four}, {"0"})
+        self.assertEqual({r["name"].split(":")[0] for r in one}, {"1"})
+
     def test_errors_are_rows_not_crashes(self):
         Fake.busy = 5
         rows = ladder.drive(self.port, 1, 1, io.StringIO(), retries=0)
