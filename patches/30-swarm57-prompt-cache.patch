@@ -1,0 +1,541 @@
+--- a/src/text/chat.cpp
++++ b/src/text/chat.cpp
+@@ -8,6 +8,7 @@
+ #include "text/unicode.h"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cmath>
+ #include <cstring>
+ #include <deque>
+@@ -30,6 +31,7 @@
+         std::vector<TokenBoundary> boundaries;
+     };
+     static constexpr std::size_t k_entries = 4;
++    std::size_t limit = k_entries;
+     std::mutex mu;
+     std::deque<std::shared_ptr<const Entry>> entries;
+ };
+@@ -72,6 +74,24 @@
+ 
+ namespace {
+ 
++thread_local PromptStats* t_prompt_stats = nullptr;
++
++// Reads the clock only while a stats sink is set.
++class StageTimer {
++  public:
++    StageTimer() : start_(t_prompt_stats ? Clock::now() : Clock::time_point{}) {}
++    void lap(std::int64_t PromptStats::*field) {
++        if (!t_prompt_stats) return;
++        const auto now = Clock::now();
++        t_prompt_stats->*field = std::chrono::duration_cast<std::chrono::nanoseconds>(now - start_).count();
++        start_ = now;
++    }
++
++  private:
++    using Clock = std::chrono::steady_clock;
++    Clock::time_point start_;
++};
++
+ constexpr std::string_view k_replacement = "\xEF\xBF\xBD";
+ constexpr std::string_view k_function_open = "<function=";
+ constexpr int k_think_tool_probe_tokens = 16;
+@@ -436,6 +456,8 @@
+ 
+ std::vector<int32_t> encode_prompt(const detail::FormatData& fmt, const std::string& text) {
+     detail::RenderCache& cache = *fmt.cache;
++    PromptStats* const stats = t_prompt_stats;
++    StageTimer timer;
+     std::deque<std::shared_ptr<const detail::RenderCache::Entry>> entries;
+     {
+         std::lock_guard lock(cache.mu);
+@@ -451,11 +473,18 @@
+         }
+     }
+ 
++    timer.lap(&PromptStats::lookup_ns);
++
+     auto entry = std::make_shared<detail::RenderCache::Entry>();
+     entry->text = text;
+     if (base && common == text.size() && base->text.size() == text.size()) {
+         entry->ids = base->ids;
+         entry->boundaries = base->boundaries;
++        if (stats) {
++            stats->exact_hit = true;
++            stats->reused_bytes = text.size();
++            stats->reused_tokens = entry->ids.size();
++        }
+     } else {
+         std::size_t byte = 0;
+         std::size_t tokens = 0;
+@@ -475,15 +504,39 @@
+             entry->boundaries.assign(base->boundaries.begin(), base->boundaries.begin() + static_cast<std::ptrdiff_t>(kept));
+         }
+         fmt.tokenizer.encode_special(std::string_view(text).substr(byte), entry->ids, &entry->boundaries, byte);
++        if (stats) {
++            stats->reused_bytes = byte;
++            stats->encoded_bytes = text.size() - byte;
++            stats->reused_tokens = tokens;
++        }
+     }
+     std::vector<int32_t> ids = entry->ids;
++    timer.lap(&PromptStats::encode_ns);
++    if (stats) {
++        stats->text_bytes = text.size();
++        stats->common_bytes = common;
++        stats->tokens = ids.size();
++    }
+     {
+         std::lock_guard lock(cache.mu);
+         if (base && common >= base->text.size() - base->text.size() / 10) {
+             cache.entries.erase(std::remove(cache.entries.begin(), cache.entries.end(), base), cache.entries.end());
++            if (stats) stats->replaced = true;
+         }
+         cache.entries.push_front(std::move(entry));
+-        while (cache.entries.size() > detail::RenderCache::k_entries) cache.entries.pop_back();
++        while (cache.entries.size() > cache.limit) {
++            cache.entries.pop_back();
++            if (stats) ++stats->evicted;
++        }
++    }
++    timer.lap(&PromptStats::insert_ns);
++    if (stats) {
++        std::lock_guard lock(cache.mu);
++        stats->entries = cache.entries.size();
++        for (const auto& e : cache.entries) {
++            stats->retained_bytes += e->text.capacity() + e->ids.capacity() * sizeof(int32_t) +
++                                     e->boundaries.capacity() * sizeof(TokenBoundary);
++        }
+     }
+     return ids;
+ }
+@@ -557,6 +610,11 @@
+         JinjaTemplate(dialect.strip_generation_tags ? strip_generation(chat_template) : chat_template),
+         dialect,
+     });
++    // SWARM57: optional exact shortcuts, off unless SEPPIA_FAST_PROMPT=1.
++    if (env::flag("SEPPIA_FAST_PROMPT").value_or(false)) {
++        data->tokenizer.set_fast_encode(true);
++        data->chat_template.set_fast_append(true);
++    }
+     const Tokenizer& tok = data->tokenizer;
+ 
+     for (const std::string_view stop : dialect.required_stops) {
+@@ -695,6 +753,15 @@
+     return load_from_path(model_path, dialects);
+ }
+ 
++void set_prompt_stats(PromptStats* sink) noexcept { t_prompt_stats = sink; }
++
++void ChatFormat::configure_prompt_cache(std::size_t entries) const {
++    detail::RenderCache& cache = *data_->cache;
++    std::lock_guard lock(cache.mu);
++    cache.limit = entries;
++    cache.entries.clear();
++}
++
+ const Tokenizer& ChatFormat::tokenizer() const { return data_->tokenizer; }
+ const ChatDialect& ChatFormat::dialect() const noexcept { return data_->dialect; }
+ int32_t ChatFormat::image_placeholder_id() const noexcept { return data_->image_placeholder_id; }
+@@ -748,6 +815,7 @@
+ std::string ChatFormat::decode(std::span<const int32_t> ids) const { return data_->tokenizer.decode_lossy(ids); }
+ 
+ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const ChatOptions& options) const {
++    StageTimer timer;
+     Json msgs = normalize_messages(messages);
+     if (!tools.is_null() && !tools.is_array()) throw ChatError("'tools' must be a list", "tools");
+     const ChatDialect& d = data_->dialect;
+@@ -811,11 +879,13 @@
+         context["enable_thinking"] = tier_level != "off";
+         context["reasoning_effort"] = std::string(tier_level);
+     }
++    timer.lap(&PromptStats::normalize_ns);
+     try {
+         prompt.text = data_->chat_template.render(context);
+     } catch (const TemplateError& e) {
+         throw ChatError(std::string("chat template error: ") + e.what());
+     }
++    timer.lap(&PromptStats::template_ns);
+     bool appended_gen_prompt = false;
+     if (data_->is_inline_tags()) {
+         if (data_->think_open_id >= 0 && data_->think_close_id >= 0) {
+--- a/src/text/chat.h
++++ b/src/text/chat.h
+@@ -103,6 +103,29 @@
+     int gen_prompt_tokens = 0;
+ };
+ 
++// SWARM57 replay counters for one ChatFormat::render call. Filled only while a sink is set on the
++// calling thread. No clock is read and nothing is counted otherwise.
++struct PromptStats {
++    std::size_t text_bytes = 0;
++    std::size_t common_bytes = 0;   // longest prefix shared with a cached prompt
++    std::size_t reused_bytes = 0;   // prefix up to the boundary whose ids were kept
++    std::size_t encoded_bytes = 0;  // suffix sent to the tokenizer
++    std::size_t reused_tokens = 0;
++    std::size_t tokens = 0;
++    std::size_t entries = 0;         // after insertion
++    std::size_t retained_bytes = 0;  // text, ids and boundaries held by the cache after insertion
++    bool exact_hit = false;
++    bool replaced = false;
++    std::size_t evicted = 0;
++    std::int64_t normalize_ns = 0;  // message normalization and template context
++    std::int64_t template_ns = 0;   // Jinja
++    std::int64_t lookup_ns = 0;     // prefix comparison
++    std::int64_t encode_ns = 0;     // copying reused ids and encoding the suffix
++    std::int64_t insert_ns = 0;
++};
++
++void set_prompt_stats(PromptStats* sink) noexcept;
++
+ struct ToolCallDelta {
+     int index = 0;
+     std::optional<std::string> id;
+@@ -278,6 +301,9 @@
+ 
+     RenderedPrompt render(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& tools,
+                           const ChatOptions& options) const;
++    // Entries kept by the shared render cache, 4 by default. Zero encodes every prompt in full.
++    // Clears the cache. Call it before serving, not while another thread renders.
++    void configure_prompt_cache(std::size_t entries) const;
+     StreamParser parser(std::span<const int32_t> prefill_ids, StreamOptions options) const;
+     StreamParser parser(std::span<const int32_t> prefill_ids, std::vector<std::string> stop = {},
+                         std::function<std::string()> id_factory = {}) const;
+--- a/src/text/jinja.cpp
++++ b/src/text/jinja.cpp
+@@ -63,6 +63,7 @@
+     if (!input.is_object()) throw std::invalid_argument("template context must be an object");
+     try {
+         jinja::context context(impl_->source);
++        context.append_in_place = fast_append_;
+         for (const auto& item : input.items()) context.set_val(item.key(), convert_json(item.value()));
+         context.set_val("raise_exception",
+                         jinja::mk_val<jinja::value_func>("raise_exception", [](const jinja::func_args& args) -> jinja::value {
+--- a/src/text/jinja.h
++++ b/src/text/jinja.h
+@@ -16,8 +16,10 @@
+   public:
+     explicit JinjaTemplate(const std::string& source);
+     std::string render(const nlohmann::ordered_json& context) const;
++    void set_fast_append(bool on) noexcept { fast_append_ = on; }
+ 
+   private:
++    bool fast_append_ = false;
+     struct Impl;
+     std::shared_ptr<const Impl> impl_;
+ };
+--- a/src/text/tokenizer.cpp
++++ b/src/text/tokenizer.cpp
+@@ -9,6 +9,9 @@
+ #include <utf8proc/utf8proc.h>
+ 
+ #include <algorithm>
++#include <atomic>
++#include <bit>
++#include <cstring>
+ #include <limits>
+ #include <queue>
+ #include <stdexcept>
+@@ -241,6 +244,117 @@
+     return pos + 1;
+ }
+ 
++std::uint64_t next_vocab_serial() noexcept {
++    static std::atomic<std::uint64_t> next{1};
++    return next.fetch_add(1, std::memory_order_relaxed);
++}
++
++// Direct-mapped memo of pieces up to 16 bytes that encode to at most three ids. The whole piece is
++// the key, so a collision only costs a miss.
++struct PieceMemo {
++    struct Slot {
++        std::uint64_t lo = 0;
++        std::uint64_t hi = 0;
++        std::array<std::int32_t, 3> ids{};
++        std::uint8_t bytes = 0;  // 0 marks an empty slot
++        std::uint8_t count = 0;
++    };
++    static constexpr std::size_t k_slots = 8192;
++    std::vector<Slot> slots;
++    std::uint64_t owner = 0;
++};
++
++struct Scalar {
++    std::int32_t cp = -1;
++    std::uint16_t cls = 0;
++    std::uint8_t length = 0;  // 0 at the end of the text
++};
++
++// piece_end for the qwen2 rule on UTF-8 bytes, without materializing code points. The comments name
++// the alternatives of k_qwen2_split_pattern in order.
++class Qwen2Scanner {
++  public:
++    explicit Qwen2Scanner(std::string_view text) : text_(text) {}
++
++    std::size_t piece_end(std::size_t pos) const {
++        const Scalar a = at(pos);
++        const std::size_t after = pos + a.length;
++        if (a.cp == '\'') {  // 's 't 're 've 'm 'll 'd
++            const std::size_t end = contraction(after);
++            if (end != 0) return end;
++        }
++        if (c_prefix(a.cls)) {  // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
++            const Scalar b = at(after);
++            if (b.length != 0 && c_letter_mark(b.cls)) return run(after + b.length, k_letter | k_m);
++        }
++        if (c_letter_mark(a.cls)) return run(after, k_letter | k_m);
++        if (c_number(a.cls)) return after;  // \p{N}
++        {                                   //  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
++            std::size_t begin = pos;
++            Scalar s = a;
++            if (c_blank(a.cls)) {
++                begin = after;
++                s = at(after);
++            }
++            if (s.length != 0 && c_symbol_no_mark(s.cls)) {
++                std::size_t p = begin + s.length;
++                for (Scalar n = at(p); n.length != 0 && c_symbol_no_mark(n.cls); n = at(p)) p += n.length;
++                return run(p, k_crlf);
++            }
++        }
++        std::size_t p = pos;  // \s*[\r\n]+|\s+(?!\S)|\s+
++        std::size_t last = pos;
++        std::size_t newline = 0;
++        for (Scalar n = a; n.length != 0 && c_space(n.cls); n = at(p)) {
++            last = p;
++            p += n.length;
++            if (c_crlf(n.cls)) newline = p;
++        }
++        if (newline != 0) return newline;
++        if (p == pos) return after;
++        return p == text_.size() || last == pos ? p : last;
++    }
++
++  private:
++    static const std::array<std::uint16_t, 128>& ascii() {
++        static const auto table = [] {
++            std::array<std::uint16_t, 128> t{};
++            for (std::int32_t cp = 0; cp < 128; ++cp) t[static_cast<std::size_t>(cp)] = classify(cp);
++            return t;
++        }();
++        return table;
++    }
++
++    Scalar at(std::size_t pos) const {
++        if (pos >= text_.size()) return {};
++        const auto byte = static_cast<unsigned char>(text_[pos]);
++        if (byte < 0x80) return {byte, ascii_[byte], 1};
++        const uni::CodepointSpan cp = uni::utf8_codepoint_at(text_, pos, "Tokenizer::encode input");
++        return {cp.value, classify(cp.value), static_cast<std::uint8_t>(cp.length)};
++    }
++
++    std::size_t run(std::size_t pos, std::uint16_t mask) const {
++        for (Scalar n = at(pos); n.length != 0 && (n.cls & mask) != 0; n = at(pos)) pos += n.length;
++        return pos;
++    }
++
++    // End of a contraction whose apostrophe ends at pos, or 0.
++    std::size_t contraction(std::size_t pos) const {
++        const auto is = [](const Scalar& s, char lower) {
++            return s.length != 0 && (s.cp == lower || s.cp == lower - 32 || (lower == 's' && s.cp == 0x17F));
++        };
++        const Scalar a = at(pos);
++        const std::size_t after = pos + a.length;
++        if (is(a, 's') || is(a, 't') || is(a, 'm') || is(a, 'd')) return after;
++        const Scalar b = at(after);
++        if ((is(a, 'r') && is(b, 'e')) || (is(a, 'v') && is(b, 'e')) || (is(a, 'l') && is(b, 'l'))) return after + b.length;
++        return 0;
++    }
++
++    std::string_view text_;
++    const std::array<std::uint16_t, 128>& ascii_ = ascii();
++};
++
+ struct BpeNode {
+     std::int32_t symbol = -1;
+     std::int32_t previous = -1;
+@@ -442,6 +556,7 @@
+         insert_merge_pair(tok.merges_, by_symbol, left, right, merged, rank++, "tokenizer.json: ");
+     }
+     populate_byte_ids(tok.byte_ids_, by_symbol, b2c, "tokenizer.json: ");
++    tok.vocab_serial_ = next_vocab_serial();
+     return tok;
+ }
+ 
+@@ -531,6 +646,7 @@
+     }
+ 
+     populate_byte_ids(tok.byte_ids_, by_symbol, b2c, "gguf: ");
++    tok.vocab_serial_ = next_vocab_serial();
+     return tok;
+ }
+ 
+@@ -580,8 +696,59 @@
+     }
+ }
+ 
++void Tokenizer::encode_ordinary_qwen2(std::string_view text, std::vector<int32_t>& ids) const {
++    static_assert(std::endian::native == std::endian::little);
++    thread_local PieceMemo memo;
++    if (memo.owner != vocab_serial_) {
++        memo.slots.assign(PieceMemo::k_slots, {});
++        memo.owner = vocab_serial_;
++    }
++    const Qwen2Scanner scanner(text);
++    for (std::size_t pos = 0; pos < text.size();) {
++        const std::size_t end = scanner.piece_end(pos);
++        const std::size_t n = end - pos;
++        if (n > 16) {
++            encode_piece(text.substr(pos, n), ids);
++            pos = end;
++            continue;
++        }
++        std::uint64_t key[2] = {0, 0};
++        if (pos + 16 <= text.size()) {
++            std::memcpy(key, text.data() + pos, 16);
++            if (n < 8) {
++                key[0] &= (std::uint64_t{1} << (8 * n)) - 1;
++                key[1] = 0;
++            } else if (n < 16) {
++                key[1] &= (std::uint64_t{1} << (8 * (n - 8))) - 1;
++            }
++        } else {
++            std::memcpy(key, text.data() + pos, n);
++        }
++        PieceMemo::Slot& slot = memo.slots[math::splitmix64(key[0] ^ std::rotl(key[1], 23) ^ n) % PieceMemo::k_slots];
++        if (slot.bytes == n && slot.lo == key[0] && slot.hi == key[1]) {
++            ids.insert(ids.end(), slot.ids.begin(), slot.ids.begin() + slot.count);
++        } else {
++            const std::size_t before = ids.size();
++            encode_piece(text.substr(pos, n), ids);
++            const std::size_t count = ids.size() - before;
++            if (count <= slot.ids.size()) {
++                slot.lo = key[0];
++                slot.hi = key[1];
++                slot.bytes = static_cast<std::uint8_t>(n);
++                slot.count = static_cast<std::uint8_t>(count);
++                std::copy(ids.begin() + static_cast<std::ptrdiff_t>(before), ids.end(), slot.ids.begin());
++            }
++        }
++        pos = end;
++    }
++}
++
+ void Tokenizer::encode_ordinary(std::string_view text, std::vector<int32_t>& ids) const {
+     if (text.empty()) return;
++    if (fast_encode_ && split_rule_ == SplitRule::qwen2) {
++        encode_ordinary_qwen2(text, ids);
++        return;
++    }
+     const auto spans = uni::utf8_codepoints(text, "Tokenizer::encode input");
+     std::vector<std::int32_t> cps(spans.size());
+     std::vector<std::uint16_t> cls(spans.size());
+--- a/src/text/tokenizer.h
++++ b/src/text/tokenizer.h
+@@ -69,6 +69,9 @@
+     void encode_special(std::string_view text, std::vector<int32_t>& ids, std::vector<TokenBoundary>* boundaries,
+                         std::size_t byte_base) const;
+     std::size_t max_added_token_bytes() const noexcept { return max_added_bytes_; }
++    // Same ids by a single pass over the bytes plus a small per-thread memo of short pieces. Only
++    // the qwen2 split rule has a fast scanner. Set before sharing the tokenizer between threads.
++    void set_fast_encode(bool on) noexcept { fast_encode_ = on; }
+     std::string decode(std::span<const int32_t> ids) const;
+     std::string decode_lossy(std::span<const int32_t> ids) const;
+     std::string token_bytes(int32_t id) const;
+@@ -94,6 +97,7 @@
+     void finalize_added_candidates();
+     void encode_ordinary(std::string_view text, std::vector<int32_t>& ids) const;
+     void encode_piece(std::string_view piece, std::vector<int32_t>& ids) const;
++    void encode_ordinary_qwen2(std::string_view text, std::vector<int32_t>& ids) const;
+ 
+     std::vector<std::string> token_bytes_;
+     std::vector<bool> special_;
+@@ -109,6 +113,8 @@
+     std::optional<int32_t> eos_id_;
+     SplitRule split_rule_ = SplitRule::gpt4_o200k;
+     std::string pre_tokenizer_;
++    bool fast_encode_ = false;
++    std::uint64_t vocab_serial_ = 0;  // owner of memo entries, shared by copies of one vocabulary
+ };
+ 
+ }
+--- a/third_party/llama-jinja/jinja/runtime.cpp
++++ b/third_party/llama-jinja/jinja/runtime.cpp
+@@ -549,7 +549,46 @@
+     return str;
+ }
+ 
++// Handles `set ns.x = ns.x + [...]`. Returns false, with nothing evaluated twice that could have a
++// side effect, when the general path must run.
++static bool try_append_in_place(const set_statement& stmt, context& ctx) {
++    if (!stmt.val || !is_stmt<member_expression>(stmt.assignee) || !is_stmt<binary_expression>(stmt.val)) return false;
++    const auto* target = cast_stmt<member_expression>(stmt.assignee);
++    const auto* add    = cast_stmt<binary_expression>(stmt.val);
++    if (add->op.value != "+" || !is_stmt<member_expression>(add->left) || !is_stmt<array_literal>(add->right)) return false;
++    const auto* source     = cast_stmt<member_expression>(add->left);
++    const auto plain_member = [](const member_expression* m) {
++        return !m->computed && is_stmt<identifier>(m->object) && is_stmt<identifier>(m->property);
++    };
++    if (!plain_member(target) || !plain_member(source)) return false;
++    const std::string& name = cast_stmt<identifier>(target->object)->val;
++    const std::string& prop = cast_stmt<identifier>(target->property)->val;
++    if (name != cast_stmt<identifier>(source->object)->val || prop != cast_stmt<identifier>(source->property)->val) return false;
++
++    const value object = ctx.get_val(name);
++    if (!object || typeid(*object) != typeid(value_object_t)) return false;
++    if (object->get_builtins().count(prop) != 0) return false;
++    auto* fields = static_cast<value_object_t*>(object.get());
++    const auto it = fields->unordered.find(target->property_key);
++    if (it == fields->unordered.end() || !it->second || typeid(*it->second) != typeid(value_array_t)) return false;
++
++    const value list  = it->second;
++    const value extra = add->right->execute(ctx);
++    // The object's ordered list and map hold one reference each and `list` is the third.
++    const auto now = fields->unordered.find(target->property_key);
++    if (list.use_count() == 3 && now != fields->unordered.end() && now->second == list) {
++        for (const auto& item : extra->as_array()) static_cast<value_array_t*>(list.get())->push_back(item);
++        return true;
++    }
++    auto result = mk_val<value_array>();
++    for (const auto& item : list->as_array()) result->push_back(item);
++    for (const auto& item : extra->as_array()) result->push_back(item);
++    fields->insert(prop, result);
++    return true;
++}
++
+ value set_statement::execute_impl(context& ctx) {
++    if (ctx.append_in_place && try_append_in_place(*this, ctx)) return mk_val<value_undefined>();
+     auto rhs = val ? val->execute(ctx) : exec_statements(body, ctx);
+ 
+     if (is_stmt<identifier>(assignee)) {
+--- a/third_party/llama-jinja/jinja/runtime.h
++++ b/third_party/llama-jinja/jinja/runtime.h
+@@ -105,6 +105,9 @@
+ 
+     std::function<void()> checkpoint;
+ 
++    // Grow `set ns.x = ns.x + [...]` in place when nothing else can see the old list. Same result.
++    bool append_in_place = false;
++
+     visitor_fn visitor;
+ 
+     // src is optional, used for error reporting
+@@ -133,7 +136,7 @@
+     // Scope of a macro or caller-block call: reads through to the scope it was defined in.
+     context(const context& caller, const std::weak_ptr<scope_frame>& lexical_scope)
+         : src(caller.src), current_time(caller.current_time), checkpoint(caller.checkpoint),
+-          captured_scopes(caller.captured_scopes) {
++          append_in_place(caller.append_in_place), captured_scopes(caller.captured_scopes) {
+         auto scope = lexical_scope.lock();
+         if (!scope) throw std::runtime_error("macro definition scope has expired");
+         frame = std::make_shared<scope_frame>(std::move(scope));
+@@ -142,7 +145,7 @@
+     // New scope (for example, a for loop) reading through to the parent's.
+     context(const context& parent)
+         : src(parent.src), current_time(parent.current_time), checkpoint(parent.checkpoint),
+-          frame(std::make_shared<scope_frame>(parent.frame)), captured_scopes(parent.captured_scopes) {}
++          append_in_place(parent.append_in_place), frame(std::make_shared<scope_frame>(parent.frame)), captured_scopes(parent.captured_scopes) {}
+ 
+     value get_val(const std::string& name) {
+         for (scope_frame* f = frame.get(); f != nullptr; f = f->parent.get()) {
