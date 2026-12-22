@@ -12,7 +12,7 @@ case "$profile" in
     replay) series=(01 02) ;;
     tune28) series=(01 02 04) ;;
     daily) series=(01 02 03 04) ;;
-    fable) series=(01 02 03 04 10 11) ;;
+    fable) series=(01 02 03 04 10 11 12) ;;
     *) echo 'Expected stock, tune28, daily, fable or replay' >&2; exit 2;;
 esac
 # OUT names the folder under runs/. Default is the profile name.

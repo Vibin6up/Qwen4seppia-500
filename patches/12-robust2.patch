@@ -1,0 +1,480 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -572,6 +572,7 @@
+   seppia_add_test(cpu models_lora tests/cpu/models_lora.cpp seppia_lora_host)
+   seppia_add_test(cpu models_qwen4 tests/cpu/models_qwen4.cpp seppia_model_qwen4_host seppia_models_common_host seppia_gpu_host)
+   seppia_add_test(cpu qwen4_mtp_window tests/cpu/qwen4_mtp_window.cpp seppia_core_host)
++  seppia_add_test(cpu scorer_files tests/cpu/scorer_files.cpp seppia_core_host)
+   seppia_add_test(cpu qwen4_wide_commit tests/cpu/qwen4_wide_commit.cpp seppia_core_host)
+   if(SEPPIA_ENABLE_CUDA)
+     seppia_add_test(cpu models_dflash2 tests/cpu/models_dflash2.cpp seppia_models_common)
+--- a/src/models/common/dflash2.cpp
++++ b/src/models/common/dflash2.cpp
+@@ -4,6 +4,7 @@
+ #include <cuda_runtime.h>
+ extern void prep23(const void*,const int*,const float*,const int*,cudaStream_t);
+ #include "models/common/dflash2.h"
++#include "models/common/scorer_files.h"
+ 
+ #include "core/cuda_check.h"
+ #include "core/memory.h"
+@@ -1054,6 +1055,7 @@
+       last_stream_(stream) {
+     const std::filesystem::path dir = resolve_dflash2_path(settings, model_path);
+     cfg_ = load_config(dir);
++    if (needs_scorer_files(shared_weights.valid_vocab_size, cfg_.hidden_size)) check_scorer_files();
+     ring_slots_ = cfg_.effective_ring_slots(max_ctx_tokens);
+     max_tokens_ = (settings.max_tokens_explicit || settings.max_tokens != 7)
+                       ? std::clamp(settings.max_tokens, 1, cfg_.num_draft_tokens())
+--- /dev/null
++++ b/src/models/common/scorer_files.h
+@@ -0,0 +1,55 @@
++#pragma once
++
++#include "core/os.h"
++
++#include <array>
++#include <cstdint>
++#include <filesystem>
++#include <fstream>
++#include <stdexcept>
++#include <string>
++#include <system_error>
++
++namespace seppia::dflash2 {
++
++inline constexpr int k_scorer_vocab = 248320;
++inline constexpr int k_scorer_width = 2048;
++
++struct ScorerFile {
++    const char* variable;
++    std::uintmax_t bytes;
++};
++
++// Sizes that policy19 in dflash2_kernels.cu reads on the first drafted round.
++inline constexpr std::array<ScorerFile, 3> k_scorer_files{{
++    {"NET22", 161 * sizeof(float)},
++    {"NET23", 289 * sizeof(float)},
++    {"ROWS23", std::uintmax_t{k_scorer_vocab} * k_scorer_width * sizeof(std::uint16_t)},
++}};
++
++constexpr bool needs_scorer_files(int target_vocab, int hidden) noexcept {
++    return target_vocab == k_scorer_vocab && hidden == k_scorer_width;
++}
++
++inline void check_scorer_files() {
++    for (const ScorerFile& file : k_scorer_files) {
++        const std::string name = file.variable;
++        const std::string value = os::env_var(file.variable);
++        if (value.empty()) throw std::runtime_error("scorer file: " + name + " is not set");
++        const std::filesystem::path path = os::path_from_utf8(value);
++        const std::string label = "scorer file: " + name + "=" + value;
++        std::error_code ec;
++        if (!std::filesystem::is_regular_file(path, ec)) {
++            throw std::runtime_error(label + " is missing or not a regular file");
++        }
++        if (!std::ifstream(path, std::ios::binary)) throw std::runtime_error(label + " cannot be opened");
++        const std::uintmax_t bytes = std::filesystem::file_size(path, ec);
++        if (ec) throw std::runtime_error(label + " has no readable size: " + ec.message());
++        if (bytes != file.bytes) {
++            throw std::runtime_error(label + " has " + std::to_string(bytes) + " bytes, expected " +
++                                     std::to_string(file.bytes));
++        }
++    }
++}
++
++}  // namespace seppia::dflash2
+--- a/src/serve/chat.cpp
++++ b/src/serve/chat.cpp
+@@ -1,6 +1,7 @@
+ #include "serve/chat.h"
+ 
+ #include "core/log.h"
++#include "core/os.h"
+ 
+ #include <httplib.h>
+ 
+@@ -25,6 +26,7 @@
+ constexpr auto k_poll_interval = std::chrono::milliseconds(50);
+ constexpr auto k_heartbeat_interval = std::chrono::seconds(5);
+ constexpr std::string_view k_heartbeat_comment = ": keep-alive\n\n";
++constexpr int k_max_body_depth = 900;
+ 
+ struct ClientDisconnected final : std::exception {
+     const char* what() const noexcept override { return "client disconnected"; }
+@@ -71,6 +73,28 @@
+     send_json(res, status, protocol_error_body(protocol, status, message, param));
+ }
+ 
++bool nested_deeper_than(std::string_view json, int limit) noexcept {
++    int depth = 0;
++    bool quoted = false;
++    for (std::size_t i = 0; i < json.size(); ++i) {
++        const char c = json[i];
++        if (quoted) {
++            if (c == '\\') {
++                ++i;
++            } else if (c == '"') {
++                quoted = false;
++            }
++        } else if (c == '"') {
++            quoted = true;
++        } else if (c == '[' || c == '{') {
++            if (++depth > limit) return true;
++        } else if (c == ']' || c == '}') {
++            --depth;
++        }
++    }
++    return false;
++}
++
+ bool parse_json_body(const httplib::Request& req, httplib::Response& res, ApiProtocol protocol,
+                      Json& out) {
+     if (!req.has_header("Content-Length") && !req.has_header("Transfer-Encoding")) {
+@@ -78,6 +102,11 @@
+         send_protocol_error(res, protocol, 411, "Content-Length required");
+         return false;
+     }
++    if (nested_deeper_than(req.body, k_max_body_depth)) {
++        send_protocol_error(res, protocol, 400,
++                            "request body is nested deeper than " + std::to_string(k_max_body_depth) + " levels");
++        return false;
++    }
+     try {
+         out = Json::parse(req.body);
+     } catch (const Json::parse_error& e) {
+@@ -200,6 +229,7 @@
+       structured_outputs_(options.structured_outputs),
+       auto_tool_grammar_(options.auto_tool_grammar),
+       thinking_share_(options.thinking_share),
++      stream_tool_args_(env::str("HF_STREAM_TOOL_ARGS") != "0"),
+       created_(static_cast<int64_t>(std::time(nullptr))),
+       grammar_(fmt),
+       scheduler_(engine, fmt.stop_ids(), options.max_queue) {}
+@@ -336,6 +366,7 @@
+     stream_opts.stop = std::move(request.stop);
+     stream_opts.accumulate = !request.stream;
+     stream_opts.parallel_tool_calls = request.parallel_tool_calls;
++    stream_opts.stream_tool_args = stream_tool_args_;
+     stream_opts.tools = std::move(request.tools);
+     text::StreamParser parser = fmt_.parser(request.prefill_ids, std::move(stream_opts));
+ 
+--- a/src/serve/chat.h
++++ b/src/serve/chat.h
+@@ -66,6 +66,7 @@
+     const bool structured_outputs_;
+     const bool auto_tool_grammar_;
+     const double thinking_share_;
++    const bool stream_tool_args_;
+     const int64_t created_;
+     text::GrammarEngine grammar_;
+     Scheduler scheduler_;
+--- a/src/serve/openai.cpp
++++ b/src/serve/openai.cpp
+@@ -534,13 +534,20 @@
+         if (!raw->is_array() || raw->empty()) {
+             throw BadRequest("'prompt_token_ids' must be a non-empty array", "prompt_token_ids");
+         }
++        const int64_t vocab_size = static_cast<int64_t>(fmt.tokenizer().vocab_size());
+         rendered.ids.clear();
+         rendered.ids.reserve(raw->size());
+         for (const Json& v : *raw) {
+             if (!v.is_number_integer()) {
+                 throw BadRequest("'prompt_token_ids' must hold integers", "prompt_token_ids");
+             }
+-            rendered.ids.push_back(static_cast<int32_t>(v.get<int64_t>()));
++            const int64_t id = v.get<int64_t>();
++            if (id < 0 || id >= vocab_size) {
++                throw BadRequest("token id " + v.dump() + " in 'prompt_token_ids' is out of range [0, " +
++                                     std::to_string(vocab_size) + ")",
++                                 "prompt_token_ids");
++            }
++            rendered.ids.push_back(static_cast<int32_t>(id));
+         }
+         rendered.prefill_ids.clear();
+         rendered.gen_prompt_tokens = 0;
+--- /dev/null
++++ b/tests/cpu/scorer_files.cpp
+@@ -0,0 +1,88 @@
++#include "core/os.h"
++#include "models/common/scorer_files.h"
++#include "test_support.h"
++
++#include <filesystem>
++#include <fstream>
++#include <stdexcept>
++#include <string>
++
++namespace {
++
++namespace fs = std::filesystem;
++using namespace seppia;
++
++struct Files {
++    fs::path dir = os::unique_temp_path(fs::temp_directory_path() / "seppia_scorer");
++
++    Files() {
++        fs::create_directories(dir);
++        for (const auto& f : dflash2::k_scorer_files) {
++            resize(f.variable, f.bytes);
++            os::set_env(f.variable, path(f.variable).string().c_str());
++        }
++    }
++    ~Files() {
++        for (const auto& f : dflash2::k_scorer_files) os::unset_env(f.variable);
++        std::error_code ec;
++        fs::remove_all(dir, ec);
++    }
++
++    fs::path path(const std::string& name) const { return dir / name; }
++
++    void resize(const std::string& name, std::uintmax_t bytes) const {
++        std::ofstream(path(name), std::ios::app).close();
++        fs::resize_file(path(name), bytes);
++    }
++};
++
++std::string failure() {
++    try {
++        dflash2::check_scorer_files();
++    } catch (const std::runtime_error& e) {
++        return e.what();
++    }
++    return {};
++}
++
++void expect_failure(const std::string& name, const std::string& reason) {
++    const std::string got = failure();
++    SEPPIA_TEST_CHECK(got.find(name) != std::string::npos);
++    SEPPIA_TEST_CHECK(got.find(reason) != std::string::npos);
++    SEPPIA_TEST_CHECK(got.find('\n') == std::string::npos);
++}
++
++}  // namespace
++
++int main() {
++    return test::run("scorer_files", [] {
++        SEPPIA_TEST_EQ(dflash2::k_scorer_files[0].bytes, std::uintmax_t{644});
++        SEPPIA_TEST_EQ(dflash2::k_scorer_files[1].bytes, std::uintmax_t{1156});
++        SEPPIA_TEST_EQ(dflash2::k_scorer_files[2].bytes, std::uintmax_t{1017118720});
++        SEPPIA_TEST_CHECK(dflash2::needs_scorer_files(248320, 2048));
++        SEPPIA_TEST_CHECK(!dflash2::needs_scorer_files(248320, 4096));
++        SEPPIA_TEST_CHECK(!dflash2::needs_scorer_files(200000, 2048));
++
++        const Files files;
++        SEPPIA_TEST_EQ(failure(), std::string{});
++        for (const auto& f : dflash2::k_scorer_files) {
++            const std::string name = f.variable;
++            const std::string good = files.path(name).string();
++
++            os::unset_env(f.variable);
++            expect_failure(name, "is not set");
++            os::set_env(f.variable, (good + ".absent").c_str());
++            expect_failure(name, "is missing or not a regular file");
++            os::set_env(f.variable, files.dir.string().c_str());
++            expect_failure(name, "is missing or not a regular file");
++            os::set_env(f.variable, good.c_str());
++
++            for (const std::uintmax_t bytes : {std::uintmax_t{0}, f.bytes - 1, f.bytes + 1}) {
++                files.resize(name, bytes);
++                expect_failure(name, "expected " + std::to_string(f.bytes));
++            }
++            files.resize(name, f.bytes);
++            SEPPIA_TEST_EQ(failure(), std::string{});
++        }
++    });
++}
+--- a/tests/cpu/serve_robust.cpp
++++ b/tests/cpu/serve_robust.cpp
+@@ -1,3 +1,4 @@
++#include "core/os.h"
+ #include "engine/fake.h"
+ #include "engine/scheduler.h"
+ #include "serve/http.h"
+@@ -20,10 +21,12 @@
+ #include <condition_variable>
+ #include <cstdint>
+ #include <functional>
++#include <limits>
+ #include <memory>
+ #include <mutex>
+ #include <optional>
+ #include <span>
++#include <sstream>
+ #include <string>
+ #include <string_view>
+ #include <thread>
+@@ -306,6 +309,163 @@
+     f.server.stop();
+ }
+ 
++Json nested_schema(int depth) {
++    Json schema = {{"type", "string"}};
++    for (int i = 0; i < depth; ++i) schema = Json{{"type", "array"}, {"items", std::move(schema)}};
++    return schema;
++}
++
++std::string with_tool_schema(std::string_view schema) {
++    const std::string head = R"({"stream":false,"messages":[{"role":"user","content":"go"}],"tools":[{"type":"function","function":{"name":"f","parameters":)";
++    return head + std::string(schema) + "}}]}";
++}
++
++std::string nested_text(int depth) {
++    std::string out;
++    for (int i = 0; i < depth; ++i) out += R"({"items":)";
++    out += "1";
++    out.append(static_cast<std::size_t>(depth), '}');
++    return out;
++}
++
++FakeConfig replying(const text::ChatFormat& fmt, std::string reply) {
++    FakeConfig cfg;
++    cfg.max_ctx_tokens = 65536;
++    cfg.responder = [&fmt, reply = std::move(reply)](const Prompt&) { return fmt.tokenizer().encode(reply, true); };
++    return cfg;
++}
++
++void expect_bad_request(const httplib::Result& r, std::string_view message) {
++    SEPPIA_TEST_CHECK(r != nullptr);
++    SEPPIA_TEST_EQ(r->status, 400);
++    const Json error = Json::parse(r->body).at("error");
++    SEPPIA_TEST_EQ(error.at("type").get<std::string>(), std::string("invalid_request_error"));
++    SEPPIA_TEST_CHECK(error.at("message").get<std::string>().find(message) != std::string::npos);
++}
++
++void test_body_nesting_limit(const text::ChatFormat& fmt) {
++    constexpr int k_limit = 900;
++    constexpr int k_tool_wrappers = 4;
++    constexpr const char* k_json = "application/json";
++    Fixture f(replying(fmt, "</think>ok<|im_end|>"), fmt);
++    httplib::Client cli = f.client();
++
++    for (const char* path : {k_chat_path, "/v1/messages", "/v1/messages/count_tokens", "/v1/responses"}) {
++        for (const int depth : {20000, 200000}) {
++            expect_bad_request(cli.Post(path, with_tool_schema(nested_text(depth)), k_json), "nested deeper");
++        }
++    }
++    expect_bad_request(cli.Post(k_chat_path, with_tool_schema(nested_text(k_limit - k_tool_wrappers + 1)), k_json),
++                       "nested deeper");
++    const auto edge = cli.Post(k_chat_path, with_tool_schema(nested_text(k_limit - k_tool_wrappers)), k_json);
++    SEPPIA_TEST_CHECK(edge != nullptr);
++    SEPPIA_TEST_EQ(edge->status, 200);
++
++    const auto sane = cli.Post(k_chat_path, with_tool_schema(nested_schema(64).dump()), k_json);
++    SEPPIA_TEST_CHECK(sane != nullptr);
++    SEPPIA_TEST_EQ(sane->status, 200);
++    Json shaped = chat_body("go", false);
++    shaped["response_format"] = {{"type", "json_schema"},
++                                 {"json_schema", {{"name", "deep"}, {"schema", nested_schema(64)}}}};
++    const auto constrained = cli.Post(k_chat_path, shaped.dump(), k_json);
++    SEPPIA_TEST_CHECK(constrained != nullptr);
++    SEPPIA_TEST_EQ(constrained->status, 200);
++
++    const std::string brackets = "\"\\" + std::string(5000, '[') + "\\\"" + std::string(5000, '{');
++    const auto text = cli.Post(k_chat_path, chat_body(brackets, false).dump(), k_json);
++    SEPPIA_TEST_CHECK(text != nullptr);
++    SEPPIA_TEST_EQ(text->status, 200);
++    Json wide = chat_body("go", false);
++    wide["metadata"] = Json::array();
++    for (int i = 0; i < 5000; ++i) wide["metadata"].push_back(Json::array());
++    const auto siblings = cli.Post(k_chat_path, wide.dump(), k_json);
++    SEPPIA_TEST_CHECK(siblings != nullptr);
++    SEPPIA_TEST_EQ(siblings->status, 200);
++    f.server.stop();
++}
++
++void test_prompt_token_ids_range(const text::ChatFormat& fmt) {
++    const int64_t vocab = static_cast<int64_t>(fmt.tokenizer().vocab_size());
++    Fixture f(replying(fmt, "</think>ok<|im_end|>"), fmt);
++    httplib::Client cli = f.client();
++    const auto post = [&](const Json& ids) {
++        Json body = chat_body("go", false);
++        body["prompt_token_ids"] = ids;
++        return cli.Post(k_chat_path, body.dump(), "application/json");
++    };
++    const auto good = post(Json::array({0, 1, vocab - 1}));
++    SEPPIA_TEST_CHECK(good != nullptr);
++    SEPPIA_TEST_EQ(good->status, 200);
++    SEPPIA_TEST_CHECK(f.engine.calls().at(0).prompt_ids ==
++                      (std::vector<int32_t>{0, 1, static_cast<int32_t>(vocab - 1)}));
++    const std::array<Json, 7> bad = {Json(vocab), Json(-1), Json(int64_t{1} << 31), Json(int64_t{1} << 32),
++                                     Json((int64_t{1} << 32) + 1), Json(std::numeric_limits<int64_t>::min()),
++                                     Json(std::numeric_limits<uint64_t>::max())};
++    for (const Json& id : bad) expect_bad_request(post(Json::array({1, id})), "out of range");
++    SEPPIA_TEST_EQ(f.engine.calls().size(), std::size_t{1});
++    f.server.stop();
++}
++
++struct Arguments {
++    std::string text;
++    int fragments = 0;
++};
++
++Arguments streamed_arguments(const Fixture& f) {
++    Json body = chat_body("go", true);
++    body["tools"] = Json::array(
++        {{{"type", "function"},
++          {"function",
++           {{"name", "write"},
++            {"parameters", {{"type", "object"}, {"properties", {{"content", {{"type", "string"}}}}}}}}}}});
++    const auto r = f.client().Post(k_chat_path, body.dump(), "application/json");
++    SEPPIA_TEST_CHECK(r != nullptr && r->status == 200);
++    Arguments out;
++    std::istringstream lines(r->body);
++    for (std::string line; std::getline(lines, line);) {
++        if (!line.starts_with("data: {")) continue;
++        const Json event = Json::parse(line.substr(6));
++        for (const Json& choice : event.at("choices")) {
++            for (const Json& call : choice.at("delta").value("tool_calls", Json::array())) {
++                const std::string part = call.at("function").value("arguments", "");
++                out.text += part;
++                if (!part.empty()) ++out.fragments;
++            }
++        }
++    }
++    return out;
++}
++
++void test_stream_tool_args_switch(const text::ChatFormat& fmt) {
++    constexpr const char* k_switch = "HF_STREAM_TOOL_ARGS";
++    const std::string value = "one \"two\"\nthree\tfour \\ five six seven eight";
++    const std::string reply = "</think><tool_call>\n<function=write>\n<parameter=content>\n" + value +
++                              "\n</parameter>\n</function>\n</tool_call><|im_end|>";
++    const auto run = [&](const char* setting) {
++        if (setting != nullptr) {
++            os::set_env(k_switch, setting);
++        } else {
++            os::unset_env(k_switch);
++        }
++        FakeConfig cfg = replying(fmt, reply);
++        cfg.token_delay_s = 0.002;
++        Fixture f(std::move(cfg), fmt);
++        os::set_env(k_switch, setting != nullptr && std::string_view(setting) == "0" ? "1" : "0");
++        const Arguments got = streamed_arguments(f);
++        os::unset_env(k_switch);
++        f.server.stop();
++        return got;
++    };
++    const Arguments off = run("0");
++    SEPPIA_TEST_EQ(Json::parse(off.text).at("content").get<std::string>(), value);
++    SEPPIA_TEST_CHECK(off.fragments <= 3);
++    for (const char* setting : {static_cast<const char*>(nullptr), "", "1", "false"}) {
++        const Arguments on = run(setting);
++        SEPPIA_TEST_EQ(on.text, off.text);
++        SEPPIA_TEST_CHECK(on.fragments > off.fragments + 5);
++    }
++}
++
+ #if defined(__linux__)
+ int port_of(const sockaddr_in& a) { return ntohs(a.sin_port); }
+ 
+@@ -348,6 +508,9 @@
+             test_withdraw_stops_within_one_round();
+         }
+         if (only.empty() || only == "arguments") test_malformed_history_arguments_do_not_reject_request(fmt);
++        if (only.empty() || only == "nesting") test_body_nesting_limit(fmt);
++        if (only.empty() || only == "ids") test_prompt_token_ids_range(fmt);
++        if (only.empty() || only == "switch") test_stream_tool_args_switch(fmt);
+ #if defined(__linux__)
+         if (only.empty() || only == "nodelay") test_accepted_socket_has_nodelay(fmt);
+ #endif
