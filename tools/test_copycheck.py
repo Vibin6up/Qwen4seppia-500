@@ -56,6 +56,17 @@ class Copy(unittest.TestCase):
             self.assertFalse(stale["ok"])
             self.assertGreaterEqual(stale["wrong"], 2)
 
+    def test_continued(self):
+        tasks = copycheck.continued()
+        self.assertEqual(len({json.dumps(body) for _, body, _ in tasks}), 4)
+        for name, body, want in tasks:
+            self.assertEqual((body["temperature"], body["top_k"], len(want)), (1.0, 20, 40))
+            self.assertIn("write a story", body["messages"][0]["content"])
+            self.assertTrue(all(line.startswith("Item ") for line in want))
+            self.assertGreater(body["max_tokens"], 40 * 34 + 600)
+        # Plain copy cases are unchanged by adding the sampled ones.
+        self.assertEqual(copycheck.cases()[0][1]["temperature"], 0)
+
     def test_divergence(self):
         self.assertIsNone(copycheck.divergence("abc", "abc"))
         self.assertEqual(copycheck.divergence("abcd", "abXd"), 2)

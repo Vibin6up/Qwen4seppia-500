@@ -47,6 +47,24 @@ def case(size, span, seed):
     return body, want + [f"TOTAL={sum(counts)}"]
 
 
+def continued(seeds=(11, 12, 13, 14)):
+    """Sampled tasks that copy and then write freely. These grade nothing beyond the copied lines.
+
+    They are a detector. After a copied run the free text is sampled, so any change in what
+    attention can see shifts a later token, and two builds that compute the same thing give
+    the same text for the same seed.
+    """
+    out = []
+    for seed in seeds:
+        body, want = case(400, 40, seed)
+        body = dict(body, temperature=1.0, top_k=20, top_p=0.95, seed=5000 + seed, max_tokens=40 * 34 + 900)
+        body["messages"] = [dict(body["messages"][0], content=body["messages"][0]["content"] +
+                                 " Below the TOTAL line, write a story of about 300 words set in this storeroom "
+                                 "that uses at least six of the note words you just repeated.")]
+        out.append((f"400-{seed}", body, want[:-1]))
+    return out
+
+
 def cases(seeds=(1, 2)):
     return [(f"{size}-{seed}", *case(size, span, seed)) for size, span in zip(SIZES, SPANS) for seed in seeds]
 
@@ -155,6 +173,14 @@ if __name__ == "__main__":
             for lap in range(args.repeat):
                 for name, body, want in cases():
                     send("copy", name, body, want, lap)
+                for name, body, want in continued():
+                    # Only the copied lines are graded; the story is compared between builds.
+                    row = bench2.run(args.port, "cont", name, body, None, timeout=900)
+                    state["first"] = False
+                    copied = "\n".join(row["answer"].strip().splitlines()[:len(want)])
+                    row.update(lap=lap, grade=grade(copied, want))
+                    print(json.dumps(row), file=out, flush=True)
+                    print(lap, "cont", name, row["prompt"], row["n"], row["grade"], flush=True)
                 for size in CHAINS:
                     for seed in (1, 2):
                         messages = []
