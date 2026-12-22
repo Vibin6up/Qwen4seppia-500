@@ -5,8 +5,18 @@ cd "$(dirname "$0")/.."
 rev=f49050c08155100b75aa36db20d98ace8dd0c985
 sha=3b9df2c1a4af151919df24aeccce57b369999e0aa85afa0b7fc079ad2725051a
 profile=${1:-daily}
-case "$profile" in stock|tune28|daily|replay) ;; *) echo 'Expected stock, tune28, daily or replay' >&2; exit 2;; esac
-out="$PWD/runs/$profile"
+# Patch series per profile. daily is the published reference and stays as it was.
+# fable is daily plus the fixes from the first development pass. See PATCHES.md.
+case "$profile" in
+    stock) series=() ;;
+    replay) series=(01 02) ;;
+    tune28) series=(01 02 04) ;;
+    daily) series=(01 02 03 04) ;;
+    fable) series=(01 02 03 04 10) ;;
+    *) echo 'Expected stock, tune28, daily, fable or replay' >&2; exit 2;;
+esac
+# OUT names the folder under runs/. Default is the profile name.
+out="$PWD/runs/${OUT:-$profile}"
 mkdir -p runs
 mkdir "$out" || { echo "Keep previous builds. Use another checkout or move $out first." >&2; exit 1; }
 archive="$out/source.tar.gz"
@@ -18,15 +28,23 @@ fi
 printf '%s  %s\n' "$sha" "$archive" | sha256sum -c -
 mkdir "$out/source" "$out/tmp"
 tar --no-same-owner -xzf "$archive" --strip-components=1 -C "$out/source"
-for file in patches/0*.patch; do
-    [[ "$profile" != stock ]] || break
-    if [[ "$file" == patches/03* && "$profile" != daily ]]; then continue; fi
-    if [[ "$file" == patches/04* && "$profile" == replay ]]; then continue; fi
-    patch --batch --forward --fuzz=0 -p1 -d "$out/source" < "$file"
+for number in "${series[@]}"; do
+    files=(patches/"$number"-*.patch)
+    [[ ${#files[@]} == 1 && -f ${files[0]} ]] || { echo "Expected one patch numbered $number" >&2; exit 1; }
+    patch --batch --forward --fuzz=0 -p1 -d "$out/source" < "${files[0]}"
 done
+# PREPARE_ONLY=1 stops after the verified unpack and patch step. Used by tools/cputests.sh.
+if [[ -n ${PREPARE_ONLY:-} ]]; then echo "Prepared $out/source"; exit 0; fi
 export TMPDIR="$out/tmp"
+# REPRO=1 maps the source directory to "." so the binary does not depend on the checkout path.
+# The original recipe (unset) embeds absolute paths. Compare builds made with the same setting.
+extra=()
+if [[ -n ${REPRO:-} ]]; then
+    map="-ffile-prefix-map=$out/source=."
+    extra=(-DCMAKE_C_FLAGS="$map" -DCMAKE_CXX_FLAGS="$map" -DCMAKE_CUDA_FLAGS="-Xcompiler=$map")
+fi
 cmake -S "$out/source" -B "$out/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DFETCHCONTENT_FULLY_DISCONNECTED=ON -DSEPPIA_BUILD_TESTS=OFF \
+  -DFETCHCONTENT_FULLY_DISCONNECTED=ON -DSEPPIA_BUILD_TESTS=OFF "${extra[@]}" \
   -DCMAKE_CUDA_ARCHITECTURES="${SM:-86}" -DCMAKE_CUDA_COMPILER="${NVCC:-$(command -v nvcc)}"
 cmake --build "$out/build" --target seppia --parallel "${JOBS:-4}"
 sha256sum "$out/build/seppia"

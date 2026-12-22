@@ -8,12 +8,16 @@ import subprocess
 from assets import FILES, ROOT, SHARDS, verify
 
 
-def command(profile, port, ctx, vision=True, draft=True):
+CHECKPOINT = ("daily", "fable")  # profiles that keep the extra PREFIX43 checkpoint
+
+
+def command(profile, port, ctx, vision=True, draft=True, build=None):
+    """Flags and environment for one server. build names the folder under runs/, default the profile."""
     if not 1024 <= port <= 65535 or not 4096 <= ctx <= 262144:
         raise ValueError("Use port 1024–65535 and context 4096–262144")
     if not draft and profile != "stock":
         raise ValueError("Use stock for the no-drafter control")
-    exe = ROOT.parent / "runs" / profile / "build" / "seppia"
+    exe = ROOT.parent / "runs" / (build or profile) / "build" / "seppia"
     flags = [str(exe), "serve", str(ROOT / SHARDS[0]), "--ctx", str(ctx),
              "--quant", "kv=fp8,dense=int8,draft=int8,vision=int8", "--prefill-chunk", "2048"]
     if draft:
@@ -28,7 +32,7 @@ def command(profile, port, ctx, vision=True, draft=True):
     flags += ["--kv-disk", "off", "--no-qcache", "--model-id", "qwen4-35b-a3b"]
     if draft:
         flags += ["--draft-tokens", "7"]
-    env = {"S500_EXTRA_CHECKPOINT": "1" if profile == "daily" else "0"}
+    env = {"S500_EXTRA_CHECKPOINT": "1" if profile in CHECKPOINT else "0"}
     if profile != "stock":
         flags += ["--auto-tool-grammar", "on", "--thinking-share", "0.75"]
         env.update(NET22=str(ROOT / "soft.bin"), NET23=str(ROOT / "full.bin"),
@@ -40,7 +44,8 @@ def command(profile, port, ctx, vision=True, draft=True):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("profile", choices=["stock", "tune28", "daily", "replay"])
+    parser.add_argument("profile", choices=["stock", "tune28", "daily", "fable", "replay"])
+    parser.add_argument("--build", help="Folder under runs/ holding the build. Default is the profile name")
     parser.add_argument("--gpu", required=True, help="One full GPU UUID from nvidia-smi -L")
     parser.add_argument("--port", default=18500, type=int)
     parser.add_argument("--ctx", default=262144, type=int)
@@ -50,7 +55,8 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", args.gpu):
         parser.error("Expected one full GPU UUID")
-    flags, extra = command(args.profile, args.port, args.ctx, not args.text_only, not args.no_drafter)
+    flags, extra = command(args.profile, args.port, args.ctx, not args.text_only, not args.no_drafter,
+                           args.build)
     if args.dry_run:
         print(flags, extra)
         return
