@@ -1,59 +1,53 @@
-# Seppia-500
+# Qwen4 × Seppia on one RTX 3090
 
-A single-stream benchmark for [Seppia](https://github.com/sfumato-ai/seppia) running Qwen4-35B-A3B on an RTX 3090. Our goal is sustained **500 generated tokens per second** on everyday coding and conversation while preserving answer quality. That goal remains open.
+**+45.9% chat throughput · 3.65× Python throughput** versus Qwen4-35B-A3B without a drafter. Already running stock hybrid DFlash2? The public tuned build delivered **another 13.7% in conversation** on the same 24 GiB card.
 
-## First result · Faster replies after edits
+[Run it locally](REPRODUCE.md) · [Inspect the CUDA changes](PATCHES.md) · [All measurements](BENCHMARKS.md) · [Instructions for your agent](AGENTS.md)
 
-Keeping one intermediate checkpoint let Seppia reuse the unchanged beginning of a long prompt after a late edit. We ran the same experimental binary with the feature enabled and disabled, using the same weights, prompts and sampling settings.
+| Public build on one RTX 3090 at 250 W | Chat tok/s | Python tok/s | First content in chat¹ | Peak VRAM |
+|---|---:|---:|---:|---:|
+| Qwen4 alone | 176.74 | 176.02 | **44.34 ms** | 19,491 MiB |
+| + stock DFlash2 and suffix | 226.85 | 623.42 | 47.40 ms | 20,021 MiB |
+| **+ Tune28+ and prefix checkpoint** | **257.87** | **642.44** | 47.11 ms | 21,025 MiB |
 
-| Measurement | Disabled | Enabled | Time saved |
+¹ Median on short chats. Rates measure decode after first content. Including prompt and HTTP time, tuned chat reached **242.73 tok/s**. PUBLIC55 ran 193 synthetic requests per build, including 60 sampled conversations and six greedy Python tasks. One pass per setup, one stream, no reasoning. [Download the comparison CSV](results/public55.csv).
+
+The tuned build passed **6/6 Python exercises, 3/3 tool calls and 10/12 exact-format checks**. Its 184 streamed core answers matched our earlier Tune28+ controls by hash. Adaptive verification can change sampled replies relative to stock. These checks cover a small workload. Test your own prompts before switching.
+
+## Where the speed comes from
+
+DFlash2 proposes a tree of next tokens. We score early branches using two tiny learned models and choose four or eight rows to verify based on how much the extra branches could add. Custom CUDA kernels reduce the cost of that pass. For long prompts, a second checkpoint lets the engine reuse text before a late edit.
+
+| Earlier matched experiment | Reference | Tuned | Result |
 |---|---:|---:|---:|
-| 16K edited prompt, first token | 2.256 s | 0.590 s | 74% |
-| Same edit, full 256-token reply | 2.947 s | 1.278 s | 57% |
-| All six requests in the 16K sequence | 13.633 s | 8.671 s | 36% |
-| All seven requests in the 28K sequence | 27.579 s | 12.446 s | 55% |
+| Chat vs fastest stock Seppia v0.8.0 configuration tested | 214.45 tok/s | **261.98 tok/s** | +22.2% |
+| Chat vs Strata v0.2.37 on the same GGUF | 176.80 tok/s | **259.34 tok/s** | +46.7% |
+| First content after late changes at 28K | 4.411 s | **0.633 s** | 85.6% less waiting |
 
-**The gain came from reading fewer input tokens.** Short coding decode averaged 433.0 tok/s with the feature disabled and 433.9 enabled. The four late lookups at 28K took about 0.64 s each with the checkpoint and 4.04 s each without it. Edits before the checkpoint forced a full reread.
+Each row comes from its own comparison. The four Tune28+ launches in the Seppia panel averaged **651.41 tok/s on Python**. Our public build peaked at **349.30 tok/s on one chat**, with two of 60 chats at or above 300. Sustained 300 in conversation remains open. The 500 in the repo name is our longer-term goal.
 
-All 26 paired output hashes matched. Both runs failed the same five strict checks across the two suites, including truncated replies and extra formatting. These are single observations on synthetic inputs, with one launch per condition in a fixed order. We did not execute generated code or establish general quality equivalence.
+## Try it
 
-[Read the experimental setup, algorithm and limitations](observations.md) · [Inspect the measurements](results/)
+Tested on native Linux, CUDA 13.5, Ryzen 9 9950X, 64 GB RAM. You need a CUDA C++20 toolchain, CMake 3.28+, Ninja, Python 3.11+ with NumPy and about 50 GB free for inputs and builds. [Setup and troubleshooting](REPRODUCE.md) covers prerequisites, lighter settings and how to compare against both baselines.
 
-## Verify the results offline
+**License** · The modified Seppia code is subject to [Business Source License 1.1, ScrapeGraphAI Inc. (Sfumato AI)](patches/LICENSE). Review its production conditions and the [model terms](REPRODUCE.md) before use.
 
-Use Python 3.10 or newer. All scripts use the standard library. No GPU or model download is required to inspect the recorded results.
-
-```sh
-python3 verify.py
-python3 compare.py results/control1.jsonl results/retain1.jsonl
+```bash
+git clone https://github.com/Vibin6up/Qwen4seppia-500.git
+cd Qwen4seppia-500
+python3 tools/verify_results.py     # offline, no GPU or model required
+SM=86 JOBS=4 bash tools/build.sh daily
+python3 tools/assets.py fetch       # large, checksum-verified downloads
+nvidia-smi -L
+python3 tools/serve.py daily --gpu GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
 ```
 
-The verifier checks the record checksums, prompt alignment, output hash agreement, prefix reuse and paired times. Published records omit generated text. The hashes allow comparison across runs. Recomputing a response hash requires the original response or an identical generation.
+Replace the placeholder with a full **idle GPU UUID**. The server listens on `http://127.0.0.1:18500/v1`. In a second terminal, from the repo root, run `python3 tools/bench.py full runs/first.jsonl`. Use the [reproduction guide](REPRODUCE.md) for a fair test.
 
-## Run the benchmark
+**Using a coding agent?** Give it this request.
 
-Bring a local OpenAI-compatible server exposing `qwen4-35b-a3b` on loopback. It must support chat completions, streaming token usage and at least 29K tokens of usable context for the longer checks. We used a 262,144-token configuration with vision enabled. The experimental cache change is described in the observations and is not bundled with this benchmark.
+> Read AGENTS.md and REPRODUCE.md. Check my hardware, verify the published numbers offline, then run the target-only, stock hybrid and daily profiles on one available GPU with the same settings. Show chat, code, latency, memory and correctness side by side. Keep existing services running.
 
-Start with a fresh server cache for each condition. Run the validation immediately after the main screen on that same server. Use a new output directory for each run. These files contain generated text and are ignored by Git.
+The recipe pins **UD-IQ4_XS**, seven draft positions, FP8 KV, INT8 dense/draft/vision settings, 2,048-token prefill chunks and a 262,144-token configured ceiling. Context capacity is separate from tested prompt length. Some kernels specialize for the 3090. We welcome repeat measurements from other cards.
 
-```sh
-mkdir -p runs/reference
-python3 screen.py 18500 runs/reference/main.jsonl
-python3 validate.py 18500 > runs/reference/checks.jsonl
-
-# Restart the server with the candidate configuration and a fresh cache.
-mkdir -p runs/candidate
-python3 screen.py 18500 runs/candidate/main.jsonl
-python3 validate.py 18500 > runs/candidate/checks.jsonl
-python3 compare.py runs/reference/main.jsonl runs/candidate/main.jsonl
-python3 verify.py runs/reference runs/candidate
-```
-
-The 17-request screen includes a warmup, code, prose, a sampled story, short-answer checks and long-context edits. The nine additional checks revisit the short answers and test revised values across an unrelated turn. Match weights, context, service flags and prompts. For a stronger result, repeat in alternating orders on fresh workloads.
-
-### Reading the metrics
-
-- **First token** is the time to the first streamed content or reasoning delta. Reasoning was disabled for this screen.
-- **Decode** divides completion tokens minus one by the time between the first and last content-bearing events. Server buffering can affect this number. The comparison omits outputs shorter than 128 tokens from speed summaries.
-- **Elapsed** includes prompt processing and generation. Sequence totals sum the client request times, excluding model startup and pauses between requests.
-- **Output hashes** use the decoded answer in the main screen. Validation strips outer whitespace first. The main screen hashes the serialized request body. Validation hashes the prompt text.
+[Patch-by-patch results](PATCHES.md) · [24 earlier launches](results/launches.csv) · [88 checkpoint measurements](results/prefix.csv) · [Original WSL benchmark](checkpoint-benchmark.md)

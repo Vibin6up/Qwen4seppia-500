@@ -1,0 +1,1260 @@
+diff --git a/docs/MODULES.md b/docs/MODULES.md
+index 5df6534..55eabd1 100644
+--- a/docs/MODULES.md
++++ b/docs/MODULES.md
+@@ -175,3 +175,5 @@ seppia serve /path/to/Inkling-2-Mini \
+ | `--kv-disk off\|auto\|DIR` / `--kv-disk-budget SIZE` | All commands | Optional NVMe disk spill tier behind host-RAM KV parking (`auto` uses `$SEPPIA_KV_DISK_DIR` or `~/.cache/seppia/kv`). |
+ | `--min-park-tokens N` | All commands | Minimum prompt length eligible for KV parking (default: `256`). |
+ | `--structured-outputs on\|off` / `--no-structured-outputs` | `serve` | Enforce OpenAI `response_format` (`json_object` / `json_schema`) via vendored XGrammar (default: `on`; `off` returns HTTP `400`). |
++| `--auto-tool-grammar on\|off` | `serve` | With `tool_choice: "auto"`: once the model has written `<tool_call>` where a call can start, only `\n<function=NAME>\n` with an offered name may follow. A token is replaced only when it breaks this. Arguments, plain answers and quoted tags stay free. Qwen4 only, other models ignore it (default: `off`). |
++| `--thinking-share F` | `serve` | Thinking may use at most this part of `max_tokens` (after it was cut to the room left in the context), also when the request has no `thinking_budget_tokens` or a larger one. A smaller one in the request wins (default: `0`, no limit). |
+diff --git a/include/seppia/engine.h b/include/seppia/engine.h
+index 97c3ce1..9d496ab 100644
+--- a/include/seppia/engine.h
++++ b/include/seppia/engine.h
+@@ -42,6 +42,12 @@ class TokenConstraint {
+     virtual void accept(int32_t token) = 0;
+     virtual int checkpoint() const = 0;
+     virtual void rollback_to(int mark) = 0;
++
++    // For a constraint that steps in only when the model breaks it. While is_pending() holds no mask is
++    // applied, and the decoder checks each token it has chosen. When one is refused it calls enforce(),
++    // which makes is_active() hold until the constraint is met, and chooses that token again.
++    virtual bool is_pending() const noexcept { return false; }
++    virtual void enforce() {}
+ };
+ 
+ inline constexpr int k_max_logit_bias = 1024;
+diff --git a/src/cli/args.cpp b/src/cli/args.cpp
+index 5c98c2c..234b670 100644
+--- a/src/cli/args.cpp
++++ b/src/cli/args.cpp
+@@ -749,6 +749,12 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
+               "enforce response_format JSON schemas via XGrammar (default: on)",
+               &f.structured_outputs_opt, "on", [](std::string_view v) { return one_of(v, {"on", "off"}); });
+     ap.alias("--no-structured-outputs", "--structured-outputs", "off");
++    ap.toggle("--auto-tool-grammar", "on|off",
++              "with tool_choice auto, enforce the opening of a tool call the model has started (default: off)",
++              &f.auto_tool_grammar_opt, "on", [](std::string_view v) { return one_of(v, {"on", "off"}); });
++    ap.option("--thinking-share", "F",
++              "thinking may use at most this part of max_tokens, in every request (0 = no limit, default: 0)",
++              &f.thinking_share);
+     ap.advanced_option("--image-max-tokens", "N", "max tokens (40x40 tiles) per single image (default: 4096)",
+                        &f.image_max_tokens);
+     ap.advanced_option("--max-images", "N", "max images per request; extras omitted with a note (default: 16)",
+@@ -767,6 +773,9 @@ void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_
+     if (f.cors_origin.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
+         throw std::invalid_argument("--cors-origin must not contain CR, LF, or NUL");
+     }
++    if (!(f.thinking_share >= 0.0 && f.thinking_share < 1.0)) {
++        throw std::invalid_argument("--thinking-share must be in [0, 1)");
++    }
+     if (ap.given("--temperature")) check_range(f.temperature, 0.0, 2.0, "--temperature must be in [0, 2]");
+     if (ap.given("--top-p") && !(f.top_p > 0.0 && f.top_p <= 1.0)) {
+         throw std::invalid_argument("--top-p must be in (0, 1]");
+@@ -788,6 +797,9 @@ void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_
+     if (f.max_queue < 0 || f.port < 0 || f.port > 65535) {
+         throw std::invalid_argument("invalid --port or --max-queue");
+     }
++    if (!one_of(parse::trim_ascii(f.auto_tool_grammar_opt), {"on", "off"})) {
++        throw std::invalid_argument("--auto-tool-grammar must be 'on' or 'off'");
++    }
+     if (!one_of(parse::trim_ascii(f.structured_outputs_opt), {"on", "off"})) {
+         throw std::invalid_argument("--structured-outputs must be 'on' or 'off'");
+     }
+diff --git a/src/cli/args.h b/src/cli/args.h
+index a292ea6..8087f37 100644
+--- a/src/cli/args.h
++++ b/src/cli/args.h
+@@ -158,6 +158,8 @@ struct ServeFlags {
+     std::string model_id;
+     std::string log_level = "INFO";
+     std::string structured_outputs_opt = "on";
++    std::string auto_tool_grammar_opt = "off";
++    double thinking_share = 0.0;
+     std::string api_key;
+     std::string api_key_file;
+     std::string cors_origin = "*";
+diff --git a/src/cli/serve.cpp b/src/cli/serve.cpp
+index cc96243..260e55b 100644
+--- a/src/cli/serve.cpp
++++ b/src/cli/serve.cpp
+@@ -149,6 +149,12 @@ int serve(int argc, char** argv) {
+         serve::ServerOptions srv_opts;
+         srv_opts.max_queue = f.max_queue;
+         srv_opts.structured_outputs = (so_lower == "on");
++        srv_opts.auto_tool_grammar =
++            parse::ascii_lower(parse::trim_ascii(f.auto_tool_grammar_opt)) == "on";
++        srv_opts.thinking_share = f.thinking_share;
++        if (f.thinking_share > 0.0) {
++            log::info("thinking limited to " + std::to_string(f.thinking_share) + " of max_tokens in every request");
++        }
+         srv_opts.api_key = api_key;
+         const std::string cors_trimmed(parse::trim_ascii(f.cors_origin));
+         srv_opts.cors_origin =
+diff --git a/src/models/common/spec_helpers.h b/src/models/common/spec_helpers.h
+index ce002fa..355fd9f 100644
+--- a/src/models/common/spec_helpers.h
++++ b/src/models/common/spec_helpers.h
+@@ -260,6 +260,15 @@ inline int clip_constrained_draft(TokenConstraint* constraint,
+     return valid;
+ }
+ 
++// True if a pending constraint does not allow the token the model has chosen freely.
++inline bool refuses(TokenConstraint* constraint, int32_t token) {
++    if (constraint == nullptr || !constraint->is_pending()) return false;
++    const int mark = constraint->checkpoint();
++    const bool is_ok = constraint->try_accept(token);
++    constraint->rollback_to(mark);
++    return !is_ok;
++}
++
+ struct BitmaskBuf {
+     uint32_t* host_words = nullptr;
+     uint32_t* dev_words = nullptr;
+diff --git a/src/models/qwen4/internal.h b/src/models/qwen4/internal.h
+index b717383..750a784 100644
+--- a/src/models/qwen4/internal.h
++++ b/src/models/qwen4/internal.h
+@@ -414,6 +414,8 @@ class Qwen4Runtime final : public ModelRuntime {
+     const float* run_step_eager(int m) override;
+     void run_greedy_step1() override;
+     const float* decode_logits(int32_t token, int position) override;
++    // Full logits of the last decode step of one token, for a step that ran with a pruned head.
++    const float* last_step_logits();
+ 
+     PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;
+     SpecStats run_plain_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
+diff --git a/src/models/qwen4/spec.cpp b/src/models/qwen4/spec.cpp
+index ca1300b..8a4fc15 100644
+--- a/src/models/qwen4/spec.cpp
++++ b/src/models/qwen4/spec.cpp
+@@ -25,18 +25,25 @@ int32_t sample_token_host(State& st, int vocab_size, Stream stream, const nn::Sa
+                           TokenConstraint* constraint) {
+     const float* modified =
+         modifier.apply(logits_dev, st.dev_logits, nullptr, 1, vocab_size, stream);
+-    const float* masked = apply_single_bitmask(bitmask_buf(st), modified, st.dev_logits,
+-                                               vocab_size, vocab_size, constraint, stream);
+-    nn::Ctx c = nn::Ctx::over(st.decode_scratch.data(), st.decode_scratch.capacity_bytes(), stream);
+-    if (sampler.params.temperature <= 0.0f) {
+-        sampler.argmax(c, {masked, 1, vocab_size}, st.dev_argmax, vocab_size, hws);
+-    } else {
+-        sampler.sample(c, {masked, 1, vocab_size}, rng, st.dev_argmax, vocab_size, hws);
+-    }
+-    CUDA_CHECK(cudaMemcpyAsync(st.host_out_token_pinned, st.dev_argmax, sizeof(int32_t),
+-                               cudaMemcpyDeviceToHost, stream));
+-    cuda::sync_download(stream);
+-    return *st.host_out_token_pinned;
++    const auto pick = [&] {
++        const float* masked = apply_single_bitmask(bitmask_buf(st), modified, st.dev_logits,
++                                                   vocab_size, vocab_size, constraint, stream);
++        nn::Ctx c =
++            nn::Ctx::over(st.decode_scratch.data(), st.decode_scratch.capacity_bytes(), stream);
++        if (sampler.params.temperature <= 0.0f) {
++            sampler.argmax(c, {masked, 1, vocab_size}, st.dev_argmax, vocab_size, hws);
++        } else {
++            sampler.sample(c, {masked, 1, vocab_size}, rng, st.dev_argmax, vocab_size, hws);
++        }
++        CUDA_CHECK(cudaMemcpyAsync(st.host_out_token_pinned, st.dev_argmax, sizeof(int32_t),
++                                   cudaMemcpyDeviceToHost, stream));
++        cuda::sync_download(stream);
++        return *st.host_out_token_pinned;
++    };
++    const int32_t tok = pick();
++    if (!refuses(constraint, tok)) return tok;
++    constraint->enforce();
++    return pick();
+ }
+ 
+ }
+@@ -82,6 +89,19 @@ void Qwen4Runtime::run_greedy_step1() {
+     sampler.argmax(c, {logits, 1, model_.vocab_size}, state_->dev_argmax, model_.vocab_size, hws);
+ }
+ 
++const float* Qwen4Runtime::last_step_logits() {
++    const int hc_dim = (model_.hc_count > 0 ? model_.hc_count : k_hc_count) * model_.hidden;
++    nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
++                              state_->decode_scratch.capacity_bytes(), stream_.get());
++    bool is_q8_ready = false;
++    const auto final_h = run_hc_mix(c, weights_->hc_head,
++                                    nn::Tensor<__nv_bfloat16>{state_->dev_hc_mid, 1, hc_dim},
++                                    nn::Tensor<const __nv_bfloat16>{}, nullptr, false, false, nullptr,
++                                    num_taps_, -1, is_q8_ready);
++    make_lm_head().forward(c, final_h, {state_->dev_logits, 1, model_.vocab_size});
++    return state_->dev_logits;
++}
++
+ const float* Qwen4Runtime::decode_logits(int32_t token, int position) {
+     sync_pending_draft_prompt();
+     if (position < static_cast<int>(state_->token_history.size())) {
+@@ -352,7 +372,11 @@ SpecStats Qwen4Runtime::run_plain_decode(
+             stats.finish = FinishReason::cancelled;
+             break;
+         }
+-        const int32_t tok = have_pruned_tok ? next_tok_pruned : select_token(logits, step);
++        int32_t tok = have_pruned_tok ? next_tok_pruned : select_token(logits, step);
++        if (have_pruned_tok && refuses(constraint, tok)) {
++            constraint->enforce();
++            tok = select_token(last_step_logits(), step);
++        }
+         have_pruned_tok = false;
+         if (constraint != nullptr) constraint->accept(tok);
+         modifier.commit(std::span<const int32_t>(&tok, 1), stream_.get());
+@@ -683,6 +707,12 @@ SpecStats Qwen4Runtime::run_spec_decode(
+                                                stream_.get()));
+                     cuda::sync_download(stream_.get());
+                     single_tok = *state_->host_out_token_pinned;
++                    if (refuses(constraint, single_tok)) {
++                        constraint->enforce();
++                        single_tok =
++                            sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng,
++                                              hws, last_step_logits(), modifier, constraint);
++                    }
+                 } else {
+                     const float* logits = decode_logits(anchor, round_pos);
+                     pos = round_pos + 1;
+@@ -773,20 +803,30 @@ SpecStats Qwen4Runtime::run_spec_decode(
+ 
+         const int raw_round_len = accepted + 1;
+         int round_len = raw_round_len;
+-        if (constraint != nullptr && !constrain_round) {
++        int drawn = raw_round_len;    // random numbers used, a refused token has used its own
++        if (constraint != nullptr) {
+             for (int i = 0; i < raw_round_len; ++i) {
++                if (refuses(constraint, committed[static_cast<std::size_t>(i)])) {
++                    constraint->enforce();
++                    round_len = i;
++                    drawn = i + 1;
++                    break;
++                }
++                // The answer ends here. A finished constraint may not take what was drafted behind it.
++                if (is_stop_token(committed[static_cast<std::size_t>(i)], stop_ids)) break;
+                 constraint->accept(committed[static_cast<std::size_t>(i)]);
+-                if (constraint->is_active() && i + 1 < raw_round_len) {
+-                    round_len = i + 1;
++                if (!constrain_round && constraint->is_active() && i + 1 < raw_round_len) {
++                    drawn = round_len = i + 1;
+                     break;
+                 }
+             }
+         }
+-        const int keep_round_acc = round_len - 1;
+-        if (round_len < raw_round_len && sampler.params.temperature > 0.0f &&
+-            (is_tree || is_wide)) {
+-            rng.counter -= static_cast<uint64_t>(raw_round_len - round_len);
++        if (drawn < raw_round_len && sampler.params.temperature > 0.0f && (is_tree || is_wide)) {
++            rng.counter -= static_cast<uint64_t>(raw_round_len - drawn);
+         }
++        // Nothing of this round is committed yet. The same round runs again, now with the mask.
++        if (round_len == 0) continue;
++        const int keep_round_acc = round_len - 1;
+ 
+         bool hit_stop = false;
+         int emit_n = 0;
+@@ -852,11 +892,6 @@ SpecStats Qwen4Runtime::run_spec_decode(
+             break;
+         }
+ 
+-        if (constraint != nullptr && constrain_round) {
+-            for (int i = 0; i < round_len; ++i) {
+-                constraint->accept(committed[static_cast<std::size_t>(i)]);
+-            }
+-        }
+         modifier.commit(
+             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
+             stream_.get());
+diff --git a/src/serve/chat.cpp b/src/serve/chat.cpp
+index b66181e..455b88f 100644
+--- a/src/serve/chat.cpp
++++ b/src/serve/chat.cpp
+@@ -198,6 +198,8 @@ ChatService::ChatService(Engine& engine, const text::ChatFormat& fmt, ServerOpti
+           return img;
+       }()),
+       structured_outputs_(options.structured_outputs),
++      auto_tool_grammar_(options.auto_tool_grammar),
++      thinking_share_(options.thinking_share),
+       created_(static_cast<int64_t>(std::time(nullptr))),
+       grammar_(fmt),
+       scheduler_(engine, fmt.stop_ids(), options.max_queue) {}
+@@ -281,7 +283,9 @@ void ChatService::handle_protocol(const httplib::Request& req, httplib::Response
+             : protocol == ApiProtocol::openai_responses ? responses_to_chat_body(body)
+                                                         : Json();
+         const Json& chat_body = needs_translation ? translated : body;
+-        const ParseOptions opts{.structured_outputs = structured_outputs_, .check_room = true};
++        const ParseOptions opts{.structured_outputs = structured_outputs_,
++                                .check_room = true,
++                                .thinking_share = thinking_share_};
+         parsed = parse_request(chat_body, fmt_, max_model_len_, sampling_defaults_, image_options_,
+                                opts);
+         std::shared_ptr<TokenConstraint> inner_constraint;
+@@ -292,6 +296,8 @@ void ChatService::handle_protocol(const httplib::Request& req, httplib::Response
+             inner_constraint = grammar_.create_tool_constraint(
+                 parsed.tool_choice, parsed.tools, parsed.parallel_tool_calls,
+                 parsed.enable_thinking, parsed.prefill_ids);
++        } else if (auto_tool_grammar_ && parsed.tool_choice.kind == text::ToolChoiceKind::auto_mode) {
++            inner_constraint = grammar_.create_auto_tool_constraint(parsed.tools, parsed.prefill_ids);
+         }
+         if (parsed.enable_thinking && parsed.thinking_budget_tokens.has_value() &&
+             *parsed.thinking_budget_tokens < parsed.max_new_tokens) {
+diff --git a/src/serve/chat.h b/src/serve/chat.h
+index ea48f33..04b2709 100644
+--- a/src/serve/chat.h
++++ b/src/serve/chat.h
+@@ -24,6 +24,8 @@ struct ServerOptions {
+     Sampling sampling{};
+     ImageOptions images{};
+     bool structured_outputs = true;
++    bool auto_tool_grammar = false;
++    double thinking_share = 0.0;
+     std::string api_key;
+     std::string cors_origin = "*";
+ };
+@@ -62,6 +64,8 @@ class ChatService {
+     const Sampling sampling_defaults_;
+     const ImageOptions image_options_;
+     const bool structured_outputs_;
++    const bool auto_tool_grammar_;
++    const double thinking_share_;
+     const int64_t created_;
+     text::GrammarEngine grammar_;
+     Scheduler scheduler_;
+diff --git a/src/serve/openai.cpp b/src/serve/openai.cpp
+index 4bc7a53..07b00b6 100644
+--- a/src/serve/openai.cpp
++++ b/src/serve/openai.cpp
+@@ -663,6 +663,13 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
+     req.enable_thinking = enable_thinking;
+     req.response_format = response_format;
+     req.max_new_tokens = static_cast<int>(std::min(max_tokens.value_or(room), room));
++    if (enable_thinking && options.thinking_share > 0.0) {
++        // Always leaves the rest of the answer length to the answer. A smaller limit in the request wins.
++        const int limit = static_cast<int>(req.max_new_tokens * options.thinking_share);
++        if (limit >= 1) {
++            req.thinking_budget_tokens = std::min(req.thinking_budget_tokens.value_or(limit), limit);
++        }
++    }
+     if (tools_ref.is_array()) req.tools = tools_ref;
+     if (rendered.gen_prompt_tokens > 0 &&
+         static_cast<std::size_t>(rendered.gen_prompt_tokens) < rendered.ids.size()) {
+diff --git a/src/serve/openai.h b/src/serve/openai.h
+index d905828..4083932 100644
+--- a/src/serve/openai.h
++++ b/src/serve/openai.h
+@@ -57,6 +57,7 @@ struct ChatRequest {
+ struct ParseOptions {
+     bool structured_outputs = true;
+     bool check_room = true;
++    double thinking_share = 0.0;  // part of max_tokens that thinking may use at most, 0 = no limit
+ };
+ 
+ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
+diff --git a/src/text/grammar.cpp b/src/text/grammar.cpp
+index 256838b..10ca3e7 100644
+--- a/src/text/grammar.cpp
++++ b/src/text/grammar.cpp
+@@ -6,6 +6,7 @@
+ #include <xgrammar/xgrammar.h>
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -325,6 +326,297 @@ class GrammarConstraint final : public TokenConstraint {
+     std::vector<Step> history_;
+ };
+ 
++// Follows the visible answer to tell a call from a quoted tool tag: lines, code fences, code spans and
++// the last character. Trivially copyable, because every accepted token keeps one for rollback.
++struct AnswerScan {
++    std::array<unsigned char, 3> tail{};
++    bool is_blank = true;        // only spaces on this line so far
++    bool is_lead = true;         // only spaces, quote marks and list markers so far
++    bool has_quote = false;      // a quote mark among them
++    bool has_marker = false;     // a list marker among them
++    bool fence_quoted = false;   // the fence was opened behind a quote mark
++    bool run_at_lead = false;
++    bool opened_here = false;    // the fence was opened on this line
++    bool is_closing = false;     // this line holds nothing but the closing fence
++    uint8_t indent = 0;
++    char run_char = 0;
++    char fence_char = 0;
++    uint16_t run = 0;
++    uint16_t span = 0;           // length of the backtick run that opened a code span on this line
++    uint16_t fence = 0;
++
++    void feed(char c) noexcept {
++        if (c == '`' || c == '~') {
++            if (run > 0 && run_char != c) end_run();
++            if (run == 0) {
++                run_char = c;
++                run_at_lead = is_lead;
++            }
++            if (run < UINT16_MAX) ++run;
++            is_blank = is_lead = false;
++        } else {
++            end_run();
++            if (c == '\n') {
++                if (is_closing) fence = 0;
++                is_closing = opened_here = false;
++                span = 0;
++                indent = 0;
++                is_blank = is_lead = true;
++                has_quote = has_marker = false;
++            } else if (c == ' ' || c == '\t' || c == '\r') {
++                if (is_blank && indent < 8) indent = static_cast<uint8_t>(indent + (c == '\t' ? 4 : 1));
++            } else {
++                is_blank = is_closing = false;
++                if (c == '>') {
++                    has_quote = true;
++                } else {
++                    has_marker = true;
++                    if (std::string_view("*-+.)0123456789").find(c) == std::string_view::npos) is_lead = false;
++                }
++            }
++        }
++        tail = {tail[1], tail[2], static_cast<unsigned char>(c)};
++    }
++
++    bool in_fence() const noexcept {
++        AnswerScan s = *this;
++        s.end_run();
++        return s.fence > 0 && !s.is_closing;
++    }
++
++    bool can_open_call() const noexcept {
++        AnswerScan s = *this;
++        s.end_run();
++        if (s.fence > 0) return s.is_closing;
++        if (s.span > 0) return false;
++        if (s.is_blank) return s.indent < 4;
++        return ends_sentence();
++    }
++
++  private:
++    void end_run() noexcept {
++        if (run == 0) return;
++        const uint16_t n = run;
++        run = 0;
++        if (fence > 0) {
++            if (opened_here && fence_char == '`' && run_char == '`') {    // ```x``` is a code span
++                span = n == fence ? uint16_t{0} : fence;
++                fence = 0;
++                opened_here = false;
++            } else {
++                is_closing = !opened_here && run_at_lead && !has_marker && (fence_quoted || !has_quote) &&
++                             run_char == fence_char && n >= fence;
++            }
++        } else if (run_at_lead && n >= 3) {
++            fence = n;
++            fence_char = run_char;
++            fence_quoted = has_quote;
++            opened_here = true;
++        } else if (run_char == '`') {
++            if (span == 0) {
++                span = n;
++            } else if (span == n) {
++                span = 0;
++            }
++        }
++    }
++
++    bool ends_sentence() const noexcept {
++        switch (tail[2]) {
++            case '.':
++            case ':':
++            case '!':
++            case '?':
++            case ')':
++            case ']': return true;
++            default: break;
++        }
++        const auto is = [&](unsigned a, unsigned b, unsigned c) {
++            return tail[0] == a && tail[1] == b && tail[2] == c;
++        };
++        return is(0xE3, 0x80, 0x82) || is(0xEF, 0xBC, 0x9A) || is(0xEF, 0xBC, 0x81) ||    // full stop, colon, !
++               is(0xEF, 0xBC, 0x9F) || is(0xEF, 0xBC, 0x89) || is(0xE2, 0x80, 0xA6);      // ?, ), ellipsis
++    }
++};
++
++// Ordinary tokens sorted by their bytes, to find the tokens that spell the start of a text.
++class TokenIndex {
++  public:
++    explicit TokenIndex(const Tokenizer& tok) : tok_(&tok) {
++        const int32_t n = static_cast<int32_t>(tok.vocab_size());
++        ids_.reserve(static_cast<std::size_t>(n));
++        for (int32_t id = 0; id < n; ++id) {
++            if (is_ordinary(id)) ids_.push_back(id);
++        }
++        std::sort(ids_.begin(), ids_.end(), [&](int32_t a, int32_t b) {
++            const std::string_view x = tok.token_bytes_view(a);
++            const std::string_view y = tok.token_bytes_view(b);
++            return x != y ? x < y : a < b;
++        });
++    }
++
++    bool is_ordinary(int32_t id) const {
++        return !tok_->is_special(id) && !tok_->is_added(id) && !tok_->token_bytes_view(id).empty();
++    }
++    std::string_view bytes(int32_t id) const { return tok_->token_bytes_view(id); }
++
++    template <class F>
++    void for_each(std::string_view text, F&& f) const {
++        auto it = std::lower_bound(ids_.begin(), ids_.end(), text, [&](int32_t id, std::string_view t) {
++            return tok_->token_bytes_view(id) < t;
++        });
++        for (; it != ids_.end() && tok_->token_bytes_view(*it) == text; ++it) f(*it);
++    }
++
++  private:
++    const Tokenizer* tok_;
++    std::vector<int32_t> ids_;
++};
++
++class AutoToolConstraint final : public TokenConstraint {
++  public:
++    AutoToolConstraint(std::shared_ptr<const TokenIndex> index, std::vector<std::string> openings,
++                       int32_t tool_open_token, int32_t tool_close_token, int32_t think_close_token,
++                       bool start_in_thinking)
++        : index_(std::move(index)),
++          openings_(std::move(openings)),
++          tool_open_token_(tool_open_token),
++          tool_close_token_(tool_close_token),
++          think_close_token_(think_close_token) {
++        state_.phase = start_in_thinking ? Phase::thinking : Phase::text;
++    }
++
++    bool is_active() const noexcept override {
++        return state_.phase == Phase::opening && state_.is_enforced;
++    }
++    bool is_pending() const noexcept override {
++        return state_.phase == Phase::opening && !state_.is_enforced;
++    }
++    void enforce() override {
++        SEPPIA_CHECK(is_pending(), "auto_tool: nothing to enforce");
++        state_.is_enforced = true;
++    }
++
++    bool fill_bitmask(uint32_t* dst_words, int word_count) override {
++        SEPPIA_CHECK(dst_words != nullptr && word_count > 0, "auto_tool: invalid bitmask buffer");
++        if (!is_active()) return false;
++        std::memset(dst_words, 0, static_cast<std::size_t>(word_count) * sizeof(uint32_t));
++        std::string_view previous;
++        for (uint32_t i = state_.first; i < state_.last; ++i) {
++            const std::string_view rest = std::string_view(openings_[i]).substr(state_.matched);
++            std::size_t len = 1;    // prefixes shared with the previous opening are done already
++            while (len <= rest.size() && len <= previous.size() && rest[len - 1] == previous[len - 1]) ++len;
++            for (; len <= rest.size(); ++len) {
++                index_->for_each(rest.substr(0, len), [&](int32_t id) {
++                    if ((id >> 5) < word_count) dst_words[id >> 5] |= uint32_t{1} << (id & 31);
++                });
++            }
++            previous = rest;
++        }
++        return true;
++    }
++
++    bool try_accept(int32_t token) override {
++        State next = state_;
++        switch (state_.phase) {
++            case Phase::thinking:
++                if (token == think_close_token_) next.phase = Phase::text;
++                break;
++            case Phase::text:
++                if (token == tool_open_token_ && state_.scan.can_open_call()) {
++                    next.phase = Phase::opening;
++                    next.head = 0;
++                    next.first = 0;
++                    next.last = static_cast<uint32_t>(openings_.size());
++                    next.matched = 0;
++                    next.is_enforced = false;
++                } else if (token == think_close_token_ && !state_.scan.in_fence()) {
++                    next.scan = AnswerScan{};
++                    next.head = 0;
++                } else {    // tags that open or close nothing are text like any other
++                    for (const char c : index_->bytes(token)) {
++                        next.scan.feed(c);
++                        if (next.head == 0) continue;
++                        next.head = c == k_call_head[next.head - 1u] ? static_cast<uint8_t>(next.head + 1) : uint8_t{0};
++                        if (next.head > k_call_head.size()) {
++                            next.phase = Phase::call;
++                            next.head = 0;
++                            break;
++                        }
++                    }
++                    if (token == tool_open_token_) next.head = state_.scan.in_fence() ? 0 : 1;
++                }
++                break;
++            case Phase::opening: {
++                if (!index_->is_ordinary(token)) return false;
++                const std::string_view bytes = index_->bytes(token);
++                const auto fits = [&](uint32_t i) {
++                    return std::string_view(openings_[i]).substr(state_.matched).starts_with(bytes);
++                };
++                while (next.first < next.last && !fits(next.first)) ++next.first;
++                while (next.first < next.last && !fits(next.last - 1)) --next.last;
++                if (next.first == next.last) return false;
++                next.matched += static_cast<uint32_t>(bytes.size());
++                if (next.matched == openings_[next.first].size()) next.phase = Phase::call;
++                break;
++            }
++            case Phase::call:
++                if (token == tool_close_token_) {
++                    next.phase = Phase::text;
++                    next.scan = AnswerScan{};
++                }
++                break;
++        }
++        history_.push_back(state_);
++        state_ = next;
++        return true;
++    }
++
++    void accept(int32_t token) override {
++        const bool ok = try_accept(token);
++        SEPPIA_CHECK(ok, "auto_tool: accepted token violates active constraint");
++    }
++
++    int checkpoint() const override { return static_cast<int>(history_.size()); }
++
++    void rollback_to(int mark) override {
++        SEPPIA_CHECK(mark >= 0 && mark <= checkpoint(), "auto_tool: rollback mark out of range");
++        if (mark == checkpoint()) return;
++        state_ = history_[static_cast<std::size_t>(mark)];
++        history_.resize(static_cast<std::size_t>(mark));
++    }
++
++  private:
++    enum class Phase : uint8_t {
++        thinking,
++        text,
++        opening,
++        call,
++    };
++
++    // A tag behind other text is a mention, unless this follows at once. Then it is a call the model has
++    // opened where none is expected. It stays unchecked, and so do its arguments.
++    static constexpr std::string_view k_call_head = "\n<function=";
++
++    struct State {
++        AnswerScan scan{};
++        Phase phase = Phase::text;
++        uint8_t head = 0;            // 1 + matched characters of k_call_head behind such a tag
++        bool is_enforced = false;    // the model has broken this opening
++        uint32_t first = 0;      // openings_[first, last) agree with the first `matched` bytes
++        uint32_t last = 0;
++        uint32_t matched = 0;
++    };
++
++    std::shared_ptr<const TokenIndex> index_;
++    std::vector<std::string> openings_;    // sorted, so the openings that still fit are neighbours
++    int32_t tool_open_token_;
++    int32_t tool_close_token_;
++    int32_t think_close_token_;
++    State state_{};
++    std::vector<State> history_;
++};
++
+ class ThinkingBudgetConstraint final : public TokenConstraint {
+   public:
+     ThinkingBudgetConstraint(int budget_tokens, std::optional<int32_t> think_open_token,
+@@ -387,6 +679,13 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
+         SEPPIA_CHECK(ok, "thinking_budget: accepted token violates active constraint");
+     }
+ 
++    bool is_pending() const noexcept override {
++        return phase_ != Phase::forcing_close && inner_ != nullptr && inner_->is_pending();
++    }
++    void enforce() override {
++        if (inner_ != nullptr) inner_->enforce();
++    }
++
+     int checkpoint() const override { return static_cast<int>(history_.size()); }
+ 
+     void rollback_to(int mark) override {
+@@ -433,6 +732,7 @@ struct GrammarEngine::Impl {
+     std::optional<xgrammar::TokenizerInfo> tokenizer_info;
+     std::optional<xgrammar::GrammarCompiler> compiler;
+     std::optional<xgrammar::Grammar> leading_ws;
++    std::shared_ptr<const TokenIndex> token_index;
+ };
+ 
+ GrammarEngine::GrammarEngine(const ChatFormat& fmt)
+@@ -611,6 +911,44 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_tool_constraint(
+     return std::make_shared<GrammarConstraint>(compiled, std::move(cfg));
+ }
+ 
++std::shared_ptr<TokenConstraint> GrammarEngine::create_auto_tool_constraint(
++    const nlohmann::ordered_json& tools, std::span<const int32_t> prefill_ids) {
++    const ChatFormat::GrammarSpec spec = fmt_.grammar_spec();
++    if (!spec.is_inline_tags || !spec.tool_open_token.has_value() || !spec.tool_close_token.has_value()) {
++        return nullptr;
++    }
++    std::vector<std::string> openings;
++    for (const ToolEntry& entry : select_allowed_tools(ToolChoice{}, tools)) {
++        // The parser ends a name at '>' and trims it. Such a name could never be called correctly.
++        if (entry.name.find_first_of("<> \t\r\n") != std::string::npos) return nullptr;
++        openings.push_back("\n<function=" + entry.name + ">\n");
++    }
++    if (openings.empty()) return nullptr;
++    std::sort(openings.begin(), openings.end());
++    openings.erase(std::unique(openings.begin(), openings.end()), openings.end());
++
++    std::shared_ptr<const TokenIndex> index;
++    {
++        std::lock_guard<std::mutex> lock(impl_->mu);
++        if (impl_->token_index == nullptr) {
++            impl_->token_index = std::make_shared<const TokenIndex>(fmt_.tokenizer());
++        }
++        index = impl_->token_index;
++    }
++    for (const std::string& opening : openings) {    // a byte without a token of its own could leave no way on
++        for (const char& c : opening) {
++            bool is_known = false;
++            index->for_each(std::string_view(&c, 1), [&](int32_t) { is_known = true; });
++            if (!is_known) return nullptr;
++        }
++    }
++    const bool start_in_thinking =
++        spec.think_close_token.has_value() && !contains_token(prefill_ids, *spec.think_close_token);
++    return std::make_shared<AutoToolConstraint>(std::move(index), std::move(openings),
++                                                *spec.tool_open_token, *spec.tool_close_token,
++                                                spec.think_close_token.value_or(-1), start_in_thinking);
++}
++
+ std::shared_ptr<TokenConstraint> GrammarEngine::wrap_thinking_budget(
+     int budget_tokens, std::span<const int32_t> prefill_ids,
+     std::shared_ptr<TokenConstraint> inner) {
+diff --git a/src/text/grammar.h b/src/text/grammar.h
+index c51fd8f..89f1093 100644
+--- a/src/text/grammar.h
++++ b/src/text/grammar.h
+@@ -64,6 +64,13 @@ class GrammarEngine {
+                                                             bool enable_thinking,
+                                                             std::span<const int32_t> prefill_ids);
+ 
++    // tool_choice "auto": the model decides whether to call. Once it has written the tool tag where a
++    // call can start, only "\n<function=NAME>\n" with an offered NAME may follow. The constraint is pending
++    // during these tokens, so an opening the model gets right is decoded as without it. Nothing after that
++    // and nothing outside of it is constrained. Returns nullptr when there is nothing to enforce.
++    std::shared_ptr<TokenConstraint> create_auto_tool_constraint(
++        const nlohmann::ordered_json& tools, std::span<const int32_t> prefill_ids);
++
+     std::shared_ptr<TokenConstraint> wrap_thinking_budget(int budget_tokens,
+                                                           std::span<const int32_t> prefill_ids,
+                                                           std::shared_ptr<TokenConstraint> inner);
+diff --git a/tests/cpu/serve_openai_spec.cpp b/tests/cpu/serve_openai_spec.cpp
+index 5872bf7..00db0f3 100644
+--- a/tests/cpu/serve_openai_spec.cpp
++++ b/tests/cpu/serve_openai_spec.cpp
+@@ -930,6 +930,46 @@ void test_stop_length_errors_and_response_format() {
+     }
+ }
+ 
++void test_auto_tool_grammar_switch() {
++    const text::ChatFormat fmt = test::make_qwen4_chat_format();
++    const Json tools = Json::parse(R"([{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}])");
++    for (const bool is_on : {false, true}) {
++        FakeConfig cfg;
++        cfg.model_id = "qwen4-auto";
++        cfg.max_ctx_tokens = 8192;
++        cfg.responder = [&](const Prompt&) { return fmt.tokenizer().encode("</think>Done.<|im_end|>", true); };
++        serve::ServerOptions opts;
++        SEPPIA_TEST_CHECK(!opts.auto_tool_grammar);
++        opts.auto_tool_grammar = is_on;
++        TestServer ts(std::move(cfg), fmt, opts);
++        const Json base = {{"model", "qwen4-auto"}, {"messages", Json::array({{{"role", "user"}, {"content", "run"}}})}};
++        const auto constraint_of = [&](const Json& extra) {
++            Json r = base;
++            r.update(extra);
++            const auto res = ts.cli.Post("/v1/chat/completions", r.dump(), "application/json");
++            SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
++            return ts.engine.calls().back().sampling.constraint;
++        };
++        // A request without tools, or one that forbids them, never gets a constraint.
++        SEPPIA_TEST_CHECK(constraint_of(Json::object()) == nullptr);
++        SEPPIA_TEST_CHECK(constraint_of({{"tools", Json::array()}}) == nullptr);
++        SEPPIA_TEST_CHECK(constraint_of({{"tools", tools}, {"tool_choice", "none"}}) == nullptr);
++        for (const Json& extra : {Json{{"tools", tools}}, Json{{"tools", tools}, {"tool_choice", "auto"}}}) {
++            const auto c = constraint_of(extra);
++            SEPPIA_TEST_EQ(c != nullptr, is_on);
++            if (c == nullptr) continue;
++            SEPPIA_TEST_CHECK(!c->is_active());
++            for (const int32_t id : fmt.tokenizer().encode("</think>\n\n<tool_call>", true)) c->accept(id);
++            SEPPIA_TEST_CHECK(c->is_pending() && !c->is_active());
++            SEPPIA_TEST_CHECK(!c->try_accept(fmt.tokenizer().encode("r", false)[0]));
++        }
++        // "required" forces the tag right after the thinking, with the switch on or off.
++        const auto forced = constraint_of({{"tools", tools}, {"tool_choice", "required"}});
++        SEPPIA_TEST_CHECK(forced != nullptr && forced->try_accept(*fmt.tokenizer().token_id("</think>")));
++        SEPPIA_TEST_CHECK(forced->is_active() && !forced->try_accept(fmt.tokenizer().encode("r", false)[0]));
++    }
++}
++
+ void test_chat_completions_timings() {
+     {
+         GenerateStats st{};
+@@ -1112,6 +1152,77 @@ void test_anthropic_branch_checkpoint_split() {
+                                  cs.prompt_ids.begin()));
+ }
+ 
++void test_thinking_share() {
++    const text::ChatFormat fmt = test::make_qwen4_chat_format();
++    const int32_t word = fmt.tokenizer().encode("r", false)[0];
++    const int32_t close = *fmt.tokenizer().token_id("</think>");
++    const auto make = [&](double share) {
++        FakeConfig cfg;
++        cfg.model_id = "qwen4-share";
++        cfg.max_ctx_tokens = 8192;
++        cfg.responder = [&](const Prompt&) { return fmt.tokenizer().encode("</think>Done.<|im_end|>", true); };
++        serve::ServerOptions opts;
++        SEPPIA_TEST_CHECK(opts.thinking_share == 0.0);
++        opts.thinking_share = share;
++        return std::make_unique<TestServer>(std::move(cfg), fmt, opts);
++    };
++    const auto off = make(0.0);
++    const auto on = make(0.75);
++    // How many thinking tokens the request allows before only </think> is left, -1 = no limit at all.
++    const auto room = [&](TestServer& ts, const Json& extra, const char* path = "/v1/chat/completions") {
++        Json r = {{"model", "qwen4-share"}, {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})}};
++        if (std::string(path) == "/v1/responses") r = {{"model", "qwen4-share"}, {"input", "hi"}};
++        r.update(extra);
++        const auto res = ts.cli.Post(path, r.dump(), "application/json");
++        SEPPIA_TEST_CHECK(res != nullptr && res->status == 200);
++        const auto c = ts.engine.calls().back().sampling.constraint;
++        if (c == nullptr) return -1;
++        int n = 0;
++        while (n < 9000 && c->try_accept(word)) ++n;
++        if (n == 9000) return -1;
++        SEPPIA_TEST_CHECK(c->try_accept(close));
++        SEPPIA_TEST_CHECK(c->try_accept(word));  // the answer itself stays free
++        return n;
++    };
++    const Json cap = {{"max_tokens", 400}};
++    const auto with = [&](const Json& more) { Json r = cap; r.update(more); return r; };
++    // Off: as before, only a limit in the request counts.
++    SEPPIA_TEST_EQ(room(*off, cap), -1);
++    const int at_300 = room(*off, with({{"thinking_budget_tokens", 300}}));
++    const int at_100 = room(*off, with({{"thinking_budget_tokens", 100}}));
++    SEPPIA_TEST_EQ(at_300 - at_100, 200);
++    // On: a request that says nothing is treated exactly like one that asks for three quarters.
++    SEPPIA_TEST_EQ(room(*on, cap), at_300);
++    SEPPIA_TEST_EQ(room(*on, {{"max_completion_tokens", 400}}), at_300);
++    SEPPIA_TEST_EQ(room(*on, with({{"thinking_budget_tokens", 300}})), at_300);
++    // A smaller limit wins, a larger one is lowered, also one that would never have applied.
++    SEPPIA_TEST_EQ(room(*on, with({{"thinking_budget_tokens", 100}})), at_100);
++    SEPPIA_TEST_EQ(room(*on, with({{"thinking_budget_tokens", 350}})), at_300);
++    SEPPIA_TEST_EQ(room(*on, with({{"thinking_budget_tokens", 400}})), at_300);
++    SEPPIA_TEST_EQ(room(*on, with({{"thinking_budget_tokens", 999999}})), at_300);
++    // Without thinking there is nothing to limit.
++    SEPPIA_TEST_EQ(room(*on, with({{"enable_thinking", false}})), -1);
++    // The other two protocols.
++    SEPPIA_TEST_EQ(room(*on, {{"max_output_tokens", 400}, {"reasoning", {{"effort", "high"}}}}, "/v1/responses"), at_300);
++    SEPPIA_TEST_EQ(room(*on, with({{"thinking", {{"type", "enabled"}, {"budget_tokens", 390}}}}), "/v1/messages"), at_300);
++    SEPPIA_TEST_EQ(room(*on, with({{"thinking", {{"type", "adaptive"}}}}), "/v1/messages"), at_300);
++    // The share is taken of what is left in the context, not of a larger wish.
++    const auto parsed = [&](const Json& extra, double share) {
++        Json r = {{"model", "m"}, {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})}};
++        r.update(extra);
++        return serve::parse_request(r, fmt, 1024, {}, {}, serve::ParseOptions{.thinking_share = share});
++    };
++    const auto wide = parsed({{"max_tokens", 32768}, {"thinking_budget_tokens", 24576}}, 0.75);
++    SEPPIA_TEST_CHECK(wide.max_new_tokens < 1024);
++    SEPPIA_TEST_EQ(*wide.thinking_budget_tokens, static_cast<int>(wide.max_new_tokens * 0.75));
++    const auto none = parsed(Json::object(), 0.75);
++    SEPPIA_TEST_EQ(*none.thinking_budget_tokens, static_cast<int>(none.max_new_tokens * 0.75));
++    SEPPIA_TEST_EQ(*parsed({{"max_tokens", 2}}, 0.75).thinking_budget_tokens, 1);
++    SEPPIA_TEST_CHECK(!parsed({{"max_tokens", 1}}, 0.75).thinking_budget_tokens.has_value());
++    SEPPIA_TEST_CHECK(!parsed({{"max_tokens", 400}}, 0.0).thinking_budget_tokens.has_value());
++    SEPPIA_TEST_EQ(*parsed({{"max_tokens", 400}, {"thinking_budget_tokens", 390}}, 0.0).thinking_budget_tokens, 390);
++}
++
+ void test_context_length_exceeded_message() {
+     const text::ChatFormat fmt = test::make_qwen4_chat_format();
+     FakeConfig cfg;
+@@ -1135,11 +1246,13 @@ int main() {
+         test_resolve_seed();
+         test_sampling_params_and_validation();
+         test_tool_choice_and_parallel_tool_calls();
++        test_auto_tool_grammar_switch();
+         test_responses_and_anthropic_extensions();
+         test_cors_preflight_with_api_key();
+         test_stop_length_errors_and_response_format();
+         test_chat_completions_timings();
+         test_anthropic_branch_checkpoint_split();
++        test_thinking_share();
+         test_context_length_exceeded_message();
+     });
+ }
+diff --git a/tests/cpu/text_grammar.cpp b/tests/cpu/text_grammar.cpp
+index 65a55e7..7d79cd1 100644
+--- a/tests/cpu/text_grammar.cpp
++++ b/tests/cpu/text_grammar.cpp
+@@ -201,6 +201,354 @@ void test_invalid_schema_throws() {
+     SEPPIA_TEST_CHECK(threw);
+ }
+ 
++const nlohmann::ordered_json k_auto_tools = nlohmann::ordered_json::parse(R"([
++    {"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}},
++    {"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}},
++    {"type": "function", "function": {"name": "read_files", "parameters": {"type": "object"}}},
++    {"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}
++])");
++
++// The mask and try_accept have to agree on every token of the vocabulary. Only an enforced opening has a mask.
++int count_allowed(seppia::TokenConstraint& c, const Tokenizer& tok) {
++    if (!c.is_active()) {
++        uint32_t none = 0;
++        SEPPIA_TEST_CHECK(c.is_pending() && !c.fill_bitmask(&none, 1));
++        c.enforce();
++    }
++    SEPPIA_TEST_CHECK(c.is_active() && !c.is_pending());
++    const int words = static_cast<int>((tok.vocab_size() + 31) / 32) + 1;
++    std::vector<uint32_t> mask(static_cast<std::size_t>(words), 0xFFFFFFFFu);
++    SEPPIA_TEST_CHECK(c.fill_bitmask(mask.data(), words));
++    SEPPIA_TEST_EQ(mask.back(), 0u);
++    const int mark = c.checkpoint();
++    int allowed = 0;
++    for (int32_t id = 0; id < static_cast<int32_t>(tok.vocab_size()); ++id) {
++        const bool is_ok = c.try_accept(id);
++        c.rollback_to(mark);
++        SEPPIA_TEST_EQ(bit_allowed(mask, id), is_ok);
++        allowed += is_ok ? 1 : 0;
++    }
++    return allowed;
++}
++
++void test_auto_tool_enforces_only_the_opening() {
++    const ChatFormat fmt = seppia::test::make_qwen4_chat_format();
++    const Tokenizer& tok = fmt.tokenizer();
++    GrammarEngine engine(fmt);
++    const auto prefill = fmt.no_thinking_prefill();
++    const int32_t tool_open = *tok.token_id("<tool_call>");
++    const int32_t im_end = *tok.token_id("<|im_end|>");
++
++    // The model may answer without a call, also with words that look like one.
++    auto c = engine.create_auto_tool_constraint(k_auto_tools, prefill);
++    SEPPIA_TEST_CHECK(c != nullptr && !c->is_active() && !c->is_pending());
++    std::vector<uint32_t> unused(static_cast<std::size_t>(tok.vocab_size() / 32 + 1), 0u);
++    SEPPIA_TEST_CHECK(!c->fill_bitmask(unused.data(), static_cast<int>(unused.size())));
++    SEPPIA_TEST_CHECK(accept_sequence(*c, tok, "No tool. read_file> <function=x>\n</tool_call> done<|im_end|>"));
++    SEPPIA_TEST_CHECK(!c->is_active() && !c->is_pending());
++
++    // Once the tag is written, every step up to the line break after the name is checked.
++    c = engine.create_auto_tool_constraint(k_auto_tools, prefill);
++    SEPPIA_TEST_CHECK(accept_sequence(*c, tok, "I will look."));
++    c->accept(tool_open);
++    SEPPIA_TEST_CHECK(c->is_pending() && !c->is_active());
++    const int opened = c->checkpoint();
++    for (const std::string_view bad : {"read_file", " ", "\n\n", "\n<tool_call>", "<function=", "\n<function=write",
++                                       "\n<function=read_filex", "\n<function=read\n", "\n<function=read_file> "}) {
++        SEPPIA_TEST_CHECK(!accept_sequence(*c, tok, bad));
++        c->rollback_to(opened);
++    }
++    SEPPIA_TEST_CHECK(!c->try_accept(tool_open));
++    SEPPIA_TEST_CHECK(!c->try_accept(im_end));
++    // Enforcement can start at any token of the opening and ends with it.
++    for (const std::string_view name : {"read", "read_file", "read_files", "bash"}) {
++        const std::vector<int32_t> ids = tok.encode("\n<function=" + std::string(name) + ">\n", true);
++        for (std::size_t from = 0; from <= ids.size(); ++from) {
++            auto f = engine.create_auto_tool_constraint(k_auto_tools, prefill);
++            f->accept(tool_open);
++            for (std::size_t i = 0; i < ids.size(); ++i) {
++                SEPPIA_TEST_EQ(f->is_pending(), i <= from);
++                SEPPIA_TEST_EQ(f->is_active(), i > from);
++                if (i >= from) SEPPIA_TEST_CHECK(count_allowed(*f, tok) > 0);
++                f->accept(ids[i]);
++            }
++            SEPPIA_TEST_CHECK(!f->is_active() && !f->is_pending());
++        }
++    }
++    // A rollback also takes back the enforcement, and a later opening starts free again.
++    const int32_t newline = tok.encode("\n", false)[0];
++    c->accept(newline);
++    c->enforce();
++    c->rollback_to(opened);
++    SEPPIA_TEST_CHECK(c->is_pending() && !c->is_active());
++    c->enforce();
++
++    // Arguments are free, also when they hold the tags themselves. The next call is checked again.
++    SEPPIA_TEST_CHECK(accept_sequence(*c, tok,
++        "\n<function=read_file>\n<parameter=path>\n</path> a < b </pa\n<tool_call>\nwhatever\n</parameter>\n</function>\n"));
++    SEPPIA_TEST_CHECK(!c->is_active() && !c->is_pending());
++    SEPPIA_TEST_CHECK(accept_sequence(*c, tok, "</tool_call>"));
++    const int closed = c->checkpoint();
++    for (const std::string_view gap : {"", "\n", "\n\n", "\nAnd one more:"}) {
++        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, gap));
++        c->accept(tool_open);
++        SEPPIA_TEST_CHECK(c->is_pending() && !c->is_active());
++        SEPPIA_TEST_CHECK(!accept_sequence(*c, tok, "bash"));
++        c->rollback_to(closed);
++        SEPPIA_TEST_CHECK(!c->is_active() && !c->is_pending());
++    }
++}
++
++void test_auto_tool_leaves_quoted_tags_alone() {
++    const ChatFormat fmt = seppia::test::make_qwen4_chat_format();
++    const Tokenizer& tok = fmt.tokenizer();
++    GrammarEngine engine(fmt);
++    const int32_t tool_open = *tok.token_id("<tool_call>");
++    const auto is_checked_after = [&](std::string_view text) {
++        auto c = engine.create_auto_tool_constraint(k_auto_tools, fmt.no_thinking_prefill());
++        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, text));
++        const int mark = c->checkpoint();
++        c->accept(tool_open);
++        const bool is_checked = c->is_pending();
++        c->rollback_to(mark);
++        c->accept(tool_open);
++        SEPPIA_TEST_EQ(c->is_pending(), is_checked);
++        return is_checked;
++    };
++    for (const std::string_view text :
++         {"", "\n", "\n\n", "  ", "I call it.", "I call it:", "Ready!", "Shall I?", "(see above)", "[]", "Use `x`.\n",
++          "A stray ` sign.\n", "Run:\n```sh\nls\n```\n", "Run:\n```sh\nls\n```", "~~~\n```\n~~~\n", "````\n```\n````\n",
++          "```one``` line.", "\xE5\xA5\xBD\xE3\x80\x82", "\xE5\xA5\xBD\xEF\xBC\x9A", "- a ``b ` c``.", "</think>"}) {
++        SEPPIA_TEST_CHECK(is_checked_after(text));
++    }
++    for (const std::string_view text :
++         {"The tag ", "The tag", "Write `", "Write ``", "\"", "'", "(", "The end. ", "    ", "\t", "- ", "1. ", "> ", "| ", "**",
++          "```\n", "```xml\n", "~~~\n", "- x:\n    ```\n    ", "```\na.", "````\n```\n", "```\n``` x\n", "~~~\n```\n",
++          "a `b.", "a ``b ` c.", "\xE5\xA5\xBD", "1. ```\n", "> ```\n"}) {
++        SEPPIA_TEST_CHECK(!is_checked_after(text));
++    }
++}
++
++// {text, is the next tag checked?}. Tags in the text are quoted or belong to a call behind other text.
++const std::vector<std::pair<std::string_view, bool>> k_quoted_tags{
++    // Several quoted pairs. The closing tag ends neither the fence nor the code span.
++    {"```\n<tool_call>\n</tool_call>\n", false},
++    {"```\n<tool_call>\n</tool_call>", false},
++    {"```xml\n<tool_call>\n<function=read>\n</function>\n</tool_call>\n\n", false},
++    {"```xml\n<tool_call>\n<function=read>\n</function>\n</tool_call>\n<tool_call>\n<function=bash>\n</function>\n</tool_call>\n",
++     false},
++    {"~~~\na.<tool_call>\n</tool_call>\nb:<tool_call></tool_call>\n", false},
++    {"```\n</think>\n", false},
++    {"```\n<tool_call>\n</tool_call>\n```\n", true},
++    {"```\n<tool_call>\n<function=read>\n</function>\n</tool_call>\n```\nNow:", true},
++    {"Write `<tool_call>` and `</tool_call>` or `", false},
++    {"Write `<tool_call>` and `</tool_call>` or ", false},
++    {"Write `<tool_call>` and `</tool_call>`.", true},
++    {"The tags <tool_call> and </tool_call> and ", false},
++    {"The tags <tool_call> and </tool_call>", false},
++    {"The tags <tool_call> and </tool_call>.\n", true},
++    // Quoted and never closed. The call after it is a real one.
++    {"The tag <tool_call> opens a call.\n", true},
++    {"The tag <tool_call> opens a call. Now ", false},
++    {"The tag `<tool_call>` opens a call.\n\n", true},
++    {"The tag \"<tool_call>\" opens a call.", true},
++    {"```\n<tool_call>\n```\n", true},
++    {"```\n<tool_call>\n<function=read>\n```\nNow the real one:\n", true},
++    {"> <tool_call>\n> <function=read>\n\n", true},
++    {"The tag <tool_call>\nopens a call.\n", true},
++    {"The tag <tool_call>\n<func opens a call.\n", true},
++    {"The tag <tool_call>\n<function opens a call.\n", true},
++    {"The tag <tool_call><tool_call>\n", true},
++    // Only a line that is nothing but the fence closes it, behind a quote mark if it was opened behind one.
++    {"```\n1. ```\n", false},
++    {"```\n- ```\n", false},
++    {"```\n> ```\n", false},
++    {"> ```\n> <tool_call>\n> </tool_call>\n> ```\n\n", true},
++    {"> ```\n> <tool_call>\n\n", false},
++    {"1. ```\n   <tool_call>\n   ```\n", true},
++    // A tag that stands alone is text too, and its last character counts.
++    {"Done.</tool_call>", false},
++    {"Done.</tool_call>\n", true},
++    {"```\na\n```</think>", true},
++    {"`</think>", true},
++    // A call behind other text. It and its arguments stay unchecked up to its end.
++    {"Now <tool_call>\n<function=read>\n", false},
++    {"Now <tool_call>\n<function=read>\n<parameter=text>\n```\nfree.\n\n", false},
++    {"A stray ` sign <tool_call>\n<function=read>\n<parameter=text>\n\n", false},
++    {"Now <tool_call>\n<function=read>\n<parameter=text>\n```\n</parameter>\n</function>\n</tool_call>", true},
++};
++
++// A mention right before a real call must leave nothing behind that outlives the call.
++void test_auto_tool_forgets_a_mention_after_a_call() {
++    const ChatFormat fmt = seppia::test::make_qwen4_chat_format();
++    const Tokenizer& tok = fmt.tokenizer();
++    GrammarEngine engine(fmt);
++    auto c = engine.create_auto_tool_constraint(k_auto_tools, fmt.no_thinking_prefill());
++    SEPPIA_TEST_CHECK(accept_sequence(*c, tok, "The tag <tool_call>\n"));
++    const int mark = c->checkpoint();
++    for (int round = 0; round < 2; ++round) {
++        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, "<tool_call>"));
++        SEPPIA_TEST_CHECK(c->is_pending());
++        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, "\n<function=read>\n</function>\n</tool_call>"));
++        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, "<function=\n<tool_call>"));
++        SEPPIA_TEST_CHECK(c->is_pending());
++        c->rollback_to(mark);
++    }
++}
++
++void test_auto_tool_tells_quoted_pairs_from_calls() {
++    const ChatFormat fmt = seppia::test::make_qwen4_chat_format();
++    const Tokenizer& tok = fmt.tokenizer();
++    GrammarEngine engine(fmt);
++    const int32_t tool_open = *tok.token_id("<tool_call>");
++    const auto is_checked = [&](seppia::TokenConstraint& c) {
++        const int mark = c.checkpoint();
++        c.accept(tool_open);
++        const bool is_pending = c.is_pending();
++        c.rollback_to(mark);
++        return is_pending;
++    };
++    for (const auto& [text, expected] : k_quoted_tags) {
++        const std::vector<int32_t> ids = tok.encode(text, true);
++        auto c = engine.create_auto_tool_constraint(k_auto_tools, fmt.no_thinking_prefill());
++        std::vector<bool> at_once;    // what a run without any rollback says after each token
++        for (const int32_t id : ids) {
++            at_once.push_back(is_checked(*c));
++            c->accept(id);
++            SEPPIA_TEST_CHECK(!c->is_pending() && !c->is_active());
++        }
++        SEPPIA_TEST_EQ(is_checked(*c), expected);
++        // Back to every earlier place, through other text and other tags, and forward again.
++        for (std::size_t to = 0; to < ids.size(); ++to) {
++            c->rollback_to(static_cast<int>(to));
++            SEPPIA_TEST_EQ(is_checked(*c), at_once[to]);
++            for (const std::string_view detour : {"```\n<tool_call>\n</tool_call>\n", " <tool_call>\n<function=", "` </tool_call>"}) {
++                for (const int32_t id : tok.encode(detour, true)) {
++                    if (!c->try_accept(id)) break;    // the detour itself may open a call
++                }
++                c->rollback_to(static_cast<int>(to));
++            }
++            for (std::size_t i = to; i < ids.size(); ++i) c->accept(ids[i]);
++            SEPPIA_TEST_EQ(is_checked(*c), expected);
++        }
++        // The same text one character at a time, for other splits into tokens.
++        c = engine.create_auto_tool_constraint(k_auto_tools, fmt.no_thinking_prefill());
++        for (const int32_t id : ids) {
++            if (tok.is_special(id) || tok.is_added(id)) {
++                c->accept(id);
++            } else {
++                for (const char& b : tok.token_bytes_view(id)) {
++                    for (const int32_t part : tok.encode(std::string_view(&b, 1), false)) c->accept(part);
++                }
++            }
++        }
++        SEPPIA_TEST_EQ(is_checked(*c), expected);
++    }
++    // After every quoted text a broken opening is refused and a right one accepted, with free arguments.
++    for (const auto& [text, expected] : k_quoted_tags) {
++        if (!expected) continue;
++        auto c = engine.create_auto_tool_constraint(k_auto_tools, fmt.no_thinking_prefill());
++        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, text));
++        c->accept(tool_open);
++        const int mark = c->checkpoint();
++        SEPPIA_TEST_CHECK(!accept_sequence(*c, tok, "read>"));
++        c->rollback_to(mark);
++        c->enforce();
++        SEPPIA_TEST_CHECK(count_allowed(*c, tok) > 0);
++        SEPPIA_TEST_CHECK(accept_sequence(*c, tok,
++            "\n<function=read>\n<parameter=text>\n```\n```\n<tool_call>\nfree\n</parameter>\n</function>\n</tool_call>"));
++        SEPPIA_TEST_CHECK(!c->is_active() && !c->is_pending() && is_checked(*c));
++    }
++}
++
++void test_auto_tool_waits_for_the_end_of_thinking() {
++    const ChatFormat fmt = seppia::test::make_qwen4_chat_format();
++    const Tokenizer& tok = fmt.tokenizer();
++    GrammarEngine engine(fmt);
++    const std::vector<int32_t> thinking{*tok.token_id("<think>")};
++    auto c = engine.create_auto_tool_constraint(k_auto_tools, thinking);
++    SEPPIA_TEST_CHECK(accept_sequence(*c, tok, "\nI could write\n<tool_call>read_file> ```"));
++    SEPPIA_TEST_CHECK(!c->is_active() && !c->is_pending());
++    SEPPIA_TEST_CHECK(accept_sequence(*c, tok, "</think>\n\n<tool_call>"));
++    SEPPIA_TEST_CHECK(c->is_pending());
++    SEPPIA_TEST_CHECK(!accept_sequence(*c, tok, "read_file>"));
++
++    auto b = engine.wrap_thinking_budget(3, thinking, engine.create_auto_tool_constraint(k_auto_tools, thinking));
++    const int32_t word = tok.encode("a", false)[0];
++    for (int i = 0; i < 3; ++i) b->accept(word);
++    SEPPIA_TEST_CHECK(b->is_active() && !b->is_pending() && !b->try_accept(word));
++    SEPPIA_TEST_CHECK(accept_sequence(*b, tok, "</think>\n\n"));
++    SEPPIA_TEST_CHECK(!b->is_active());
++    const int mark = b->checkpoint();
++    SEPPIA_TEST_CHECK(accept_sequence(*b, tok, "<tool_call>"));
++    SEPPIA_TEST_CHECK(b->is_pending() && count_allowed(*b, tok) > 0);
++    b->rollback_to(mark);
++    SEPPIA_TEST_CHECK(accept_sequence(*b, tok, "Plain answer.<|im_end|>"));
++}
++
++void test_auto_tool_rollback_matches_a_fresh_run() {
++    const ChatFormat fmt = seppia::test::make_qwen4_chat_format();
++    const Tokenizer& tok = fmt.tokenizer();
++    GrammarEngine engine(fmt);
++    const std::vector<int32_t> ids = tok.encode(
++        "Look:\n```\n<tool_call>\n</tool_call>\n<tool_call>\n```\nA <tool_call> tag.\nNow.<tool_call>\n<function=read_files>\n<parameter=p>\nx\n</parameter>\n</function>\n"
++        "</tool_call>\n<tool_call>\n<function=read>\n</function>\n</tool_call><|im_end|>", true);
++    const auto fresh = [&](std::size_t n) {
++        auto c = engine.create_auto_tool_constraint(k_auto_tools, fmt.no_thinking_prefill());
++        for (std::size_t i = 0; i < n; ++i) c->accept(ids[i]);
++        return c;
++    };
++    auto c = fresh(0);
++    uint32_t seed = 7;
++    std::size_t at = 0;
++    const int words = static_cast<int>((tok.vocab_size() + 31) / 32);
++    for (int step = 0; step < 4000; ++step) {
++        seed = seed * 1664525u + 1013904223u;
++        const std::size_t to = (seed >> 8) % (ids.size() + 1);
++        if (to < at) {
++            c->rollback_to(static_cast<int>(to));
++        } else {
++            for (std::size_t i = at; i < to; ++i) c->accept(ids[i]);
++        }
++        at = to;
++        if (step % 16 != 0) continue;
++        auto f = fresh(at);
++        std::vector<uint32_t> a(static_cast<std::size_t>(words)), b(static_cast<std::size_t>(words));
++        SEPPIA_TEST_EQ(c->is_pending(), f->is_pending());
++        SEPPIA_TEST_CHECK(!c->is_active() && !f->is_active());
++        if (c->is_pending()) {    // the mask shows the whole state of the opening. Taken back right after.
++            const int mark = c->checkpoint();
++            c->enforce();
++            f->enforce();
++            c->accept(ids[at]);
++            c->rollback_to(mark);
++            SEPPIA_TEST_CHECK(c->is_active());
++        }
++        SEPPIA_TEST_EQ(c->fill_bitmask(a.data(), words), f->fill_bitmask(b.data(), words));
++        SEPPIA_TEST_CHECK(a == b);
++        if (c->is_active()) {
++            c = fresh(at);
++        }
++    }
++}
++
++void test_auto_tool_stays_out_when_it_cannot_help() {
++    const ChatFormat fmt = seppia::test::make_qwen4_chat_format();
++    GrammarEngine engine(fmt);
++    const auto prefill = fmt.no_thinking_prefill();
++    using Json = nlohmann::ordered_json;
++    SEPPIA_TEST_CHECK(engine.create_auto_tool_constraint(Json(), prefill) == nullptr);
++    SEPPIA_TEST_CHECK(engine.create_auto_tool_constraint(Json::array(), prefill) == nullptr);
++    for (const std::string_view name : {"", "a b", "a>b", "a<b", "a\nb", "a "}) {
++        const Json tools = Json::array({Json{{"function", {{"name", "ok"}}}}, Json{{"function", {{"name", name}}}}});
++        const auto c = engine.create_auto_tool_constraint(tools, prefill);
++        SEPPIA_TEST_EQ(c == nullptr, !name.empty());    // a nameless entry is skipped, as for "required"
++    }
++    const ChatFormat other = seppia::test::make_inkling2_chat_format("{{ messages[0].content }}");
++    GrammarEngine other_engine(other);
++    SEPPIA_TEST_CHECK(other_engine.create_auto_tool_constraint(k_auto_tools, {}) == nullptr);
++}
++
+ }  // namespace
+ 
+ int main() {
+@@ -210,5 +558,12 @@ int main() {
+         test_think_trigger_and_rollback();
+         test_inkling_trigger_and_soft_stop();
+         test_invalid_schema_throws();
++        test_auto_tool_enforces_only_the_opening();
++        test_auto_tool_leaves_quoted_tags_alone();
++        test_auto_tool_tells_quoted_pairs_from_calls();
++        test_auto_tool_forgets_a_mention_after_a_call();
++        test_auto_tool_waits_for_the_end_of_thinking();
++        test_auto_tool_rollback_matches_a_fresh_run();
++        test_auto_tool_stays_out_when_it_cannot_help();
+     });
+ }

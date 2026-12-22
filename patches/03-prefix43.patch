@@ -1,0 +1,51 @@
+--- a/src/engine/session.cpp
++++ b/src/engine/session.cpp
+@@ -345,6 +345,28 @@
+             if (reuse == ReuseMode::checkpoint && has_checkpoint_ && !checkpoint_parked_) {
+                 park_checkpoint();
+             }
++            static const bool extra_checkpoint = env::flag("S500_EXTRA_CHECKPOINT").value_or(false);
++            if (extra_checkpoint && store_ != nullptr && !tap_dump && start == 0 &&
++                prompt.images.empty() && split >= 8192 && split <= 65536) {
++                const int boundary = ((split * 7 / 8) / 2048) * 2048;
++                if (boundary >= min_split && boundary < split) {
++                    const models::PrefillRequest prefix{
++                        .tokens = ids.first(static_cast<std::size_t>(boundary)),
++                        .images = {},
++                        .start_pos = 0,
++                        .record_taps = record_taps,
++                        .cancel = cancel,
++                    };
++                    if (runtime_.prefill(prefix, drafter_).cancelled) {
++                        return PrefillOutcome{nullptr, reused_tokens, reuse, true};
++                    }
++                    save_checkpoint_at(static_cast<std::size_t>(boundary));
++                    if (park_checkpoint(true)) {
++                        perf::state().note("s500_checkpoint", "parked intermediate text prefix");
++                    }
++                    start = boundary;
++                }
++            }
+             const models::PrefillRequest head_req{
+                 .tokens = ids.subspan(static_cast<std::size_t>(start),
+                                       static_cast<std::size_t>(split - start)),
+--- a/src/tier/slab.cpp
++++ b/src/tier/slab.cpp
+@@ -1,4 +1,5 @@
+ #include "tier/slab.h"
++#include "core/os.h"
+ 
+ #include "core/math.h"
+ #include "tier/prefix.h"
+@@ -74,7 +75,10 @@
+     for (std::size_t i = slots_.size(); i > 0; --i) {
+         const std::size_t idx = i - 1;
+         if (slots_[idx].id == protected_id) continue;
+-        if (is_superseded_by(slots_[idx].meta->entry.tokens, entry.tokens)) {
++        static const bool retain = env::flag("S500_EXTRA_CHECKPOINT").value_or(false);
++        const Entry& stored = slots_[idx].meta->entry;
++        if (retain && stored.warmed_prefix && stored.tokens.size() < entry.tokens.size()) continue;
++        if (is_superseded_by(stored.tokens, entry.tokens)) {
+             SlabEvicted ev = erase_at(idx, true);
+             if (evicted_out) evicted_out->push_back(std::move(ev));
+         }

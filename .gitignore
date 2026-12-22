@@ -22,3 +22,8 @@ runs/
 .venv/
 __pycache__/
 *.py[cod]
+assets/
+*.f16
+*.gguf.*
+*.part
+build/
