@@ -127,7 +127,7 @@ A prefill chunk of 128 tokens or fewer copied its token ids into one shared page
 
 - **Files and functions:** `qwen4/forward.cpp` (prefill pass, token upload for the PLE lookup and for the embedding).
 - **Switches:** none.
-- **Status:** hardening. Found by code reading in the audit of upstream fixes (ledger UPF-05). On this machine the overwrite was **not observed**: the candidate with and without `CUDA_LAUNCH_BLOCKING=1`, and a build with this patch, gave identical replies on all 180 held-out chats on both cards, 38 of them in the exposed window (`gpu/hf24`). Something earlier in each chunk evidently waits for the stream at today's timing; nothing in the code promises that. In the fable series since this result.
+- **Status:** hardening. Found by code reading in the audit of upstream fixes (ledger UPF-05). The overwrite was **not observed**: the candidate with and without `CUDA_LAUNCH_BLOCKING=1`, and a build with this patch, gave identical replies on all 180 held-out chats on both cards, 38 of them in the exposed window (`gpu/hf24`). Why it does not occur is unknown; no wait was found in the code. The 38 prompts were cold, with one full chunk queued ahead, in one session: longer prompts, cached appends and concurrent sessions were not tested. In the fable series since this result.
 - **Test:** the 180 held-out chats on the same binary with and without `CUDA_LAUNCH_BLOCKING=1`, and on a build with this patch. No CPU test: the path needs CUDA.
 - **Limits:** the wide-verification pass uses the same buffers but rewrites them only after a round's download has synchronised.
 
@@ -260,9 +260,9 @@ Experimental, in no profile; apply on top of the `lab` series. `HF_P_DOWN=tree|p
 
 A measured loss, in no recommended profile; build it with the `head33` profile. With `SEPPIA_PRUNED_HEAD=1`, decode rounds score the vocabulary through a three-plane pruned scan of the INT8 output head (BF16 activations) and rescore the survivors, instead of the full matrix product. With the switch unset the binary answers exactly as the fable series does (190 of 190 on the chat set).
 
-- **Result:** 15% slower on both cards (219 and 222 tok/s against 257 and 260; `gpu/hf27`), and only 87 of 190 answers equal the control's, so the scan is not exact as built. The engine's own `PRUNEDHEAD` counters show why it cannot be faster: about 242,000 of 248,320 tokens survive to the third plane and about 105,000 are rescored per launch.
+- **Result:** 15% slower on both cards in a screening run of two pairs per card (219 and 222 tok/s against 257 and 260; `gpu/hf27`). 87 of 190 answers equal the control's; different replies were expected, because this arm rescores with BF16 instead of INT8 activations, so they say nothing about the exactness of the scan. The engine's own `PRUNEDHEAD` counters show why it is not faster: per row about a quarter of the 248,320 tokens survive (55,000–64,000), the union over a launch's rows reaches about 242,000 at the third plane, and about 105,000 are rescored per launch.
 - **Measured on** series 01 02 03 04 10 11 12 13 14 15 22 23 33 (before patch 16 joined the series). The patch applies without offsets on the `head33` series; that series itself was not run.
-- **What would change the verdict:** a bound that discards most of the vocabulary before the third plane, and a logit-level exactness test before any timing.
+- **What would change the verdict:** a bound that leaves a few thousand tokens per row, not tens of thousands, and a top-k comparison test at the logit level before any timing.
 
 ### Profiles (`tools/build.sh`)
 
@@ -274,8 +274,10 @@ A measured loss, in no recommended profile; build it with the `head33` profile. 
 | daily | 01 02 03 04 |
 | fable | 01 02 03 04 10 11 12 13 14 15 16 22 |
 | fable23 | the fable series, then 23 (the width-rule switch: faster by 0.4% but it changes replies, so it is not in fable) |
-| head33 | the fable23 series, then 33 (the pruned output head: a measured loss) |
+| head33 | the fable23 series, then 33 (the pruned output head: a large loss in a screening run) |
 | lab | the fable series, then 21 24 25 26 27 28 29 |
+
+**Build identity.** `REPRO=1` maps the source path out of the binary; `REPRO=2` also builds under a fixed mount path (needs bubblewrap) and prints an id, the sha256 without the symbol table. Neither gives one hash for one source: the CUDA compiler returns one of at least three results for `src/kernels/gdn/prefill.cu` from run to run (three different results in four compiles of the same command), and every CUDA object carries the compiler's temporary file name in its symbol table. Check a rebuilt binary by behaviour: the replies of the chat set and of the held-out set must equal the recorded ones. Six separately built binaries of this series gave identical replies.
 
 ### Running the fable profile (`tools/serve.py`)
 
