@@ -18,6 +18,10 @@ the visible tests but must fail the hidden ones. `selfcheck` proves all of this.
   python3 agentload.py tasks --seed S --out DIR
   python3 agentload.py run --port P [--port Q] --agents N --duration SEC --output OUT.jsonl
   python3 agentload.py summary OUT.jsonl
+
+A second try at failed tasks: `run --only OUT.jsonl --attempt 1 --total-budget SEC` takes the tasks that an ended
+run did not verify, with new sampling seeds, and gives each the time its first try left. tools/second_opinion.py
+compares such runs.
 """
 import argparse
 import collections
@@ -45,7 +49,7 @@ import qualify
 from heldout import MASTER, outside_git
 
 KINDS = ("implement", "fix", "extend", "longedit")
-FAILURES = ("hidden-fail", "step-limit", "tool-format", "context", "server-error", "timeout")
+FAILURES = ("hidden-fail", "step-limit", "tool-format", "test-timeouts", "context", "server-error", "timeout")
 UNCOUNTED = ("cutoff",)     # Stopped by the harness. Not a finished attempt by the model.
 
 
@@ -3710,6 +3714,11 @@ TOOLS = [
 STRIKES = 3     # Replies in a row without a usable tool call end a task. Server errors in a row stop an agent
 
 
+def ran_out(result):
+    """Did a test run end at a time limit? At the CPU limit the kernel kills the program, which leaves no other sign."""
+    return bool(result["stopped"]) and (result["stopped"] == "wall-clock timeout" or result["seconds"] >= 0.9 * LIMITS["cpu"])
+
+
 class Stop(Exception):
     """Ends the model loop of a task. The text is the way it ended."""
 
@@ -3725,6 +3734,7 @@ def classify(call):
 
 
 def seed_for(run_seed, *parts):
+    """The sampling seed of a task. Attempts above 0 add themselves to the parts, so attempt 0 keeps its old seeds."""
     return int(hashlib.sha256(json.dumps([run_seed, *parts]).encode()).hexdigest()[:8], 16) % (1 << 31)
 
 
@@ -3843,7 +3853,7 @@ class Agent(threading.Thread):
         except (Stop, RuntimeError, OSError, http.client.HTTPException, ValueError, LookupError, TypeError, AttributeError) as error:
             row["elapsed"] = time.monotonic() - began
             how = "timeout" if isinstance(error, Stop) else "server-error"
-            if "context_length" in str(error):
+            if any(word in str(error) for word in ("context_length", "exceed_context_size")):    # The second is llama.cpp
                 how = "context"
             if load.halt.is_set() or how == "timeout" and state["cutoff"]:
                 how = "cutoff"
@@ -3870,6 +3880,8 @@ class Agent(threading.Thread):
     def tool(self, space, state, name, args):
         """The result text of one valid call."""
         if name == "finish":
+            if time.monotonic() >= state["deadline"]:       # A test run earlier in the same reply used up the budget.
+                raise Stop("cutoff" if state["cutoff"] else "timeout")
             state["summary"] = args["summary"][:500]
             raise Stop("finish")
         if name == "run_tests":
@@ -3878,6 +3890,13 @@ class Agent(threading.Thread):
             # --tool-delay stands for a slow build or test suite: the agent waits while its server is free.
             self.load.halt.wait(self.load.args.tool_delay)
             state["test_runs"] += 1
+            state["test_timeouts"] = state["test_timeouts"] + 1 if ran_out(result) else 0
+            cap = self.load.args.max_test_timeouts
+            if cap and state["test_timeouts"] >= cap:
+                self.load.write(dict(type="cap", **state["label"], step=state["steps"], test_timeouts=cap, t=self.load.now()))
+                print(f"{self.load.now():8.1f}s port {self.port} agent {self.number} {state['label']['task']:32} "
+                      f"CAP: {cap} test runs in a row hit the time limit", flush=True)
+                raise Stop("test-timeouts")
             return text
         try:
             return getattr(space, name)(**args)
@@ -3917,16 +3936,20 @@ class Agent(threading.Thread):
                 raise Stop("tool-format")
         raise Stop("step-limit")
 
-    def attempt(self, order, cycle, task):
-        """Work on one task, grade it, write its line. Returns the failure class or None."""
+    def attempt(self, order, cycle, task, used=None):
+        """Work on one task, grade it, write its line. Returns the failure class or None. `used` is the time of the first try."""
         load, args = self.load, self.load.args
-        label = dict(task=task.id, kind=task.kind, level=task.level, order=order, cycle=cycle, port=self.port, agent=self.number)
+        seed = seed_for(args.seed, task.id, cycle, *(["attempt", args.attempt] if args.attempt else []))
+        label = dict(task=task.id, kind=task.kind, level=task.level, order=order, cycle=cycle, port=self.port, agent=self.number,
+                     model=args.model, attempt=args.attempt, seed=seed)
         start, limit = time.monotonic(), args.task_timeout
+        if args.total_budget is not None:
+            limit = max(0.0, min(limit, args.total_budget - used))
         ends = start + limit
-        state = dict(label=label, seed=seed_for(args.seed, task.id, cycle), steps=0, deadline=min(ends, load.last), cutoff=load.last < ends,
+        state = dict(label=label, seed=seed, steps=0, deadline=min(ends, load.last), cutoff=load.last < ends,
                      prefill_s=0.0, decode_s=0.0, wait_s=0.0, model_s=0.0, tools_s=0.0, tokens_in=0, tokens_out=0, cached=0,
-                     test_runs=0, summary=None)
-        row = dict(type="task", **label, sha=task.sha, seed=state["seed"], t0=load.now())
+                     test_runs=0, test_timeouts=0, summary=None)
+        row = dict(type="task", **label, sha=task.sha, budget_s=limit, used_s=used, t0=load.now())
         messages = [dict(role="system", content=SYSTEM), dict(role="user", content=task.prompt)]
         with tempfile.TemporaryDirectory(prefix="task-", dir=load.work) as folder:
             space = Workspace(Path(folder) / "project", task.files)
@@ -3934,19 +3957,20 @@ class Agent(threading.Thread):
                 self.talk(task, space, state, messages)
             except Stop as stop:
                 ended = str(stop)
+            worked = time.monotonic() - start
             files, verify = space.snapshot(), time.monotonic()
             graded = None
-            if ended in ("finish", "step-limit", "tool-format"):
+            if ended in ("finish", "step-limit", "tool-format", "test-timeouts"):
                 with load.slots:
                     graded = grade_files(files, task.hidden)
         verified = bool(graded and graded["ok"])
         failure = None if verified else "hidden-fail" if ended == "finish" else ended
         row.update(verified=verified, failure=failure, ended=ended,
                    hidden=graded and {k: graded[k] for k in ("ran", "bad", "stopped")},
-                   verify_s=time.monotonic() - verify, wall_s=time.monotonic() - start, t1=load.now(),
+                   work_s=worked, verify_s=time.monotonic() - verify, wall_s=time.monotonic() - start, t1=load.now(),
                    files_sha=bench.digest(json.dumps(files, sort_keys=True).encode()),
                    **{k: state[k] for k in ("steps", "prefill_s", "decode_s", "wait_s", "model_s", "tools_s", "tokens_in", "tokens_out",
-                                            "cached", "test_runs", "summary")})
+                                            "cached", "test_runs", "test_timeouts", "summary")})
         load.write(row)
         if args.keep:
             write_tree(args.keep / f"{order:04}-{task.id}", {
@@ -3960,8 +3984,24 @@ class Agent(threading.Thread):
 class Order:
     """The fixed task order. Every block of four holds one task of each kind. Each pass uses a new bank."""
 
-    def __init__(self, seed, kinds=KINDS):
+    def __init__(self, seed, kinds=KINDS, only=None):
         self.seed, self.kinds, self.items, self.at, self.lock = seed, kinds, [], 0, threading.Lock()
+        self.only = None if only is None else self.pick(only)
+
+    def pick(self, only):
+        """The chosen tasks as (order, cycle, task, used), with the order numbers they have in the full run."""
+        plans, out = {}, []
+        for item in sorted(only, key=lambda item: item["order"]):
+            cycle = item["cycle"]
+            if cycle not in plans:
+                plans[cycle] = {task.id: task for task in self.plan(cycle)}
+            task = plans[cycle].get(item["task"])
+            if task is None or task.sha != item["sha"]:
+                raise ValueError(f"--only: task {item['task']} of cycle {cycle} is not the one in this bank")
+            out.append((item["order"], cycle, task, item.get("used_s")))
+        if len({(cycle, task.id) for _, cycle, task, _ in out}) != len(out):
+            raise ValueError("--only: a task is listed twice")
+        return out
 
     def plan(self, cycle):
         rng, groups = random.Random(f"order:{self.seed}:{cycle}"), {kind: [] for kind in self.kinds}
@@ -3978,7 +4018,11 @@ class Order:
         return out
 
     def next(self):
+        """The next (order, cycle, task), or with a list of chosen tasks (order, cycle, task, used) and None at its end."""
         with self.lock:
+            if self.only is not None:
+                self.at += 1
+                return self.only[self.at - 1] if self.at <= len(self.only) else None
             while self.at >= len(self.items):
                 cycle = self.items[-1][0] + 1 if self.items else 0
                 self.items += [(cycle, task) for task in self.plan(cycle)]
@@ -3993,8 +4037,9 @@ class Load:
         self.args, self.out, self.work = args, out, args.work
         self.lock, self.halt, self.slots = threading.Lock(), threading.Event(), threading.Semaphore(args.sandboxes)
         # With --same-order every port walks the whole order by itself, which makes two servers comparable.
-        shared = Order(args.seed, args.kinds)
-        self.orders = {port: Order(args.seed, args.kinds) if args.same_order else shared for port in args.port}
+        only = args.chosen["tasks"] if args.only else None
+        shared = Order(args.seed, args.kinds, only)
+        self.orders = {port: Order(args.seed, args.kinds, only) if args.same_order else shared for port in args.port}
         self.taken, self.notes, self.fault = collections.Counter(), [], None
         self.start, self.last = time.monotonic(), math.inf
         self.window = args.duration
@@ -4151,6 +4196,37 @@ def summary_text(rows):
     return "\n".join(out)
 
 
+# ---- A second try ----
+
+def unsolved(path, seed=None, kinds=None):
+    """The tasks an ended run tried and did not verify: {source, seed, kinds, cut, tasks: [{order, cycle, task, sha, used_s}]}.
+
+    Tasks cut off by the harness were not finished attempts, so they are left out and counted in `cut`.
+    A file with one JSON object of the same shape, as `second_opinion.py failures` writes it, works too.
+    """
+    data = Path(path).read_bytes()
+    rows = [json.loads(line) for line in data.splitlines()] if data.count(b"\n{") else [json.loads(data)]
+    head = rows[0]
+    if head.get("type") == "run":
+        end = rows[-1]
+        if end["type"] != "end" or end["fault"] or end["notes"]:
+            raise ValueError(f"{path}: the run did not end properly")
+        if len(head["ports"]) != 1 and head["same_order"]:
+            raise ValueError(f"{path}: several ports ran the same tasks, so a task has more than one result")
+        tasks = [r for r in rows if r["type"] == "task"]
+        out = dict(seed=head["seed"], kinds=head["kinds"], cut=sum(r["failure"] in UNCOUNTED for r in tasks),
+                   tasks=[dict(order=r["order"], cycle=r["cycle"], task=r["task"], sha=r["sha"], used_s=r["wall_s"])
+                          for r in sorted(tasks, key=lambda r: r["order"]) if not r["verified"] and r["failure"] not in UNCOUNTED])
+    elif isinstance(head.get("tasks"), list) and "seed" in head and "kinds" in head:
+        out = dict(seed=head["seed"], kinds=head["kinds"], cut=head.get("cut", 0), tasks=head["tasks"])
+    else:
+        raise ValueError(f"{path}: neither a result file nor a task list")
+    for name, value in (("seed", seed), ("kinds", kinds)):
+        if value is not None and out[name] != value:
+            raise ValueError(f"{path}: made with {name} {out[name]}, this run has {value}")
+    return dict(source=str(path), sha256=hashlib.sha256(data).hexdigest(), **out)
+
+
 # ---- Commands ----
 
 def selfcheck(seed, cycles=1, quiet=False):
@@ -4181,8 +4257,15 @@ def write_bank(seed, out):
 
 
 def run(args):
-    if args.duration is None and args.tasks is None:
-        raise ValueError("give --duration, --tasks or both")
+    if args.duration is None and args.tasks is None and not args.only:
+        raise ValueError("give --duration, --tasks or both, or --only")
+    if args.attempt and not args.temperature:
+        raise ValueError("--attempt changes the sampling seed, and at temperature 0 there is no sampling")
+    args.chosen = unsolved(args.only, args.seed, args.kinds) if args.only else None
+    if args.total_budget is not None and (not args.only or any(t.get("used_s") is None for t in args.chosen["tasks"])):
+        raise ValueError("--total-budget needs --only with the time that each first try used")
+    if args.only:
+        Order(args.seed, args.kinds, args.chosen["tasks"])      # Refuses a list from another bank before anything is written.
     if len(set(args.port)) != len(args.port):
         raise ValueError("every --port needs its own server")
     sandbox_selftest()
@@ -4202,7 +4285,9 @@ def run(args):
                         seed=args.seed, bank_sha=bank_sha(bank(args.seed)), kinds=args.kinds, same_order=args.same_order, model=args.model,
                         effort=args.effort, temperature=args.temperature, max_steps=args.max_steps, max_tokens=args.max_tokens,
                         max_context=args.max_context, task_timeout=args.task_timeout, max_retries=args.max_retries,
-                        tool_delay=args.tool_delay,
+                        tool_delay=args.tool_delay, attempt=args.attempt, total_budget=args.total_budget,
+                        max_test_timeouts=args.max_test_timeouts, sandboxes=args.sandboxes, limits=dict(LIMITS, wall=WALL),
+                        only=args.chosen and dict({k: args.chosen[k] for k in ("source", "sha256", "cut")}, tasks=len(args.chosen["tasks"])),
                         prefix_sha=bench.digest(json.dumps([SYSTEM, TOOLS]).encode()), wall_clock=time.time()))
         load.go()
     rows = [json.loads(line) for line in path.read_text().splitlines()]
@@ -4242,6 +4327,9 @@ def main(argv=None):
     one.add_argument("--keep", type=Path, help="Empty or new folder that keeps every final workspace and conversation")
     one.add_argument("--seed", type=int, default=MASTER)
     one.add_argument("--kinds", type=lambda s: s.split(","), default=list(KINDS), help="Comma-separated subset of " + ",".join(KINDS))
+    one.add_argument("--attempt", type=int, default=0, help="Number of this try. Each number samples with other seeds. Tasks and order stay")
+    one.add_argument("--only", type=Path, metavar="FILE",
+                     help="Only the tasks that this ended run did not verify (its result file, or a list from second_opinion.py failures)")
     one.add_argument("--same-order", action="store_true", help="Every port gets the same tasks in the same order")
     one.add_argument("--model", default="qwen4-35b-a3b")
     one.add_argument("--effort", default="none", help="reasoning_effort of every request")
@@ -4249,7 +4337,11 @@ def main(argv=None):
     one.add_argument("--max-steps", type=positive(int), default=24)
     one.add_argument("--max-tokens", type=positive(int), default=4096, help="Output limit of one step")
     one.add_argument("--max-context", type=positive(int), help="Stop a task when the server reports more prompt tokens than this")
-    one.add_argument("--task-timeout", type=positive(float), default=900)
+    one.add_argument("--task-timeout", type=positive(float), default=900,
+                     help="Seconds for one task: queueing, prefill, thinking, tools and retries. Only the final grading comes after it")
+    one.add_argument("--total-budget", type=positive(float), help="With --only: a task gets at most this minus the time its first try used")
+    one.add_argument("--max-test-timeouts", type=positive(int),
+                     help="End a task after this many run_tests calls in a row that hit a time limit. Default: no cap")
     one.add_argument("--timeout", type=positive(float), default=300, help="Seconds without data before a request fails")
     one.add_argument("--max-retries", type=int, default=120, help="Retries of one request after HTTP 503")
     one.add_argument("--sandboxes", type=positive(int), default=4, help="Sandboxes at the same time. Waiting for one counts as tool time")
@@ -4277,6 +4369,8 @@ def main(argv=None):
             return int(bool(failed))
         if not set(args.kinds) <= set(KINDS):
             cli.error(f"--kinds must come from {','.join(KINDS)}")
+        if args.attempt < 0:
+            cli.error("--attempt counts from 0")
         if args.keep:
             args.keep.mkdir(parents=True, exist_ok=True)
         return run(args)

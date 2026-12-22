@@ -357,6 +357,142 @@ class Loads(unittest.TestCase):
         self.assertTrue(all(t["test_runs"] >= 1 and t["tools_s"] >= 0.3 * t["test_runs"] for t in tasks), tasks)
         self.assertEqual([t["failure"] for t in tasks], [None] * 2)
 
+    # Attempts, budgets and chosen tasks
+
+    # Request hashes of steady() on the first 8 tasks, taken with the version before --attempt existed.
+    FIRST_VERSION = "0373aa43a042f361b72d648c76139599d64a1d524294599a4d7e08450bb460fc"
+
+    @staticmethod
+    def steady(server, body, turn):
+        """Solves without run_tests, whose output holds times. So the same requests come every time."""
+        steps = [[call("list_files")]] + [[call("write_file", path=p, content=t)] for p, t in task_of(body).solution.items()]
+        return dict(calls=(steps + [[call("finish", summary="done")]])[turn])
+
+    def test_attempt_changes_only_the_seed(self):
+        sent, seeds = {}, {}
+        for options in ((), ("--attempt", "0"), ("--attempt", "1"), ("--attempt", "1"), ("--attempt", "2")):
+            server = self.serve(self.steady)
+            tasks, requests = self.load([server], "--tasks", "8", *options)
+            number = int(options[1]) if options else 0
+            self.assertEqual(self.rows[0]["attempt"], number)
+            self.assertEqual({(r["attempt"], r["model"]) for r in tasks + requests}, {(number, "qwen4-35b-a3b")})
+            for t in tasks:
+                self.assertEqual({r["seed"] for r in requests if r["order"] == t["order"]}, {t["seed"]})
+            self.assertEqual([b["seed"] for b in server.bodies], [r["seed"] for r in requests])
+            sent[len(sent)] = [{k: v for k, v in b.items() if k != "seed"} for b in server.bodies]
+            seeds.setdefault(number, []).append([t["seed"] for t in tasks])
+            if number == 0:
+                self.assertEqual(a.bench.digest("".join(r["request_sha"] for r in requests).encode()), self.FIRST_VERSION)
+        self.assertTrue(all(bodies == sent[0] for bodies in sent.values()))     # Same tasks, order, text and settings.
+        self.assertEqual((seeds[0][0], seeds[1][0]), (seeds[0][1], seeds[1][1]))
+        self.assertEqual(len({x for number in seeds for x in seeds[number][0]}), 24)
+
+    def test_only_the_failed_tasks_run_again(self):
+        def half(server, body, turn):
+            part = "careless" if task_of(body).kind in ("fix", "extend") else "solution"
+            return solver(part)(server, body, turn)
+        first, _ = self.load([self.serve(half)], "--tasks", "30", "--agents", "3")
+        source = self.folder / "out-1.jsonl"
+        failed = sorted((t["order"], t["cycle"], t["task"], t["sha"]) for t in first if not t["verified"])
+        self.assertEqual(len(failed), sum(t["kind"] in ("fix", "extend") for t in first))
+        again, _ = self.load([self.serve(solver())], "--only", str(source), "--attempt", "1", "--agents", "2", "--total-budget", "500")
+        self.assertEqual(sorted((t["order"], t["cycle"], t["task"], t["sha"]) for t in again), failed)
+        self.assertTrue(all(t["verified"] and t["attempt"] == 1 for t in again))
+        walls = {t["order"]: t["wall_s"] for t in first}
+        self.assertTrue(all(t["used_s"] == walls[t["order"]] and abs(t["budget_s"] - (500 - t["used_s"])) < 1e-6 for t in again))
+        only = self.rows[0]["only"]
+        self.assertEqual((only["tasks"], only["cut"], only["sha256"]), (len(failed), 0, a.bench.digest(source.read_bytes())))
+        # Nothing failed the second time, so a third stage has nothing to do and still ends properly.
+        none, _ = self.load([self.serve(solver())], "--only", str(self.folder / "out-2.jsonl"))
+        self.assertEqual(none, [])
+
+    def test_only_refuses_other_banks_and_broken_runs(self):
+        self.load([self.serve(solver("careless"))], "--tasks", "2")
+        source = self.folder / "out-1.jsonl"
+        rows = [json.loads(line) for line in source.read_text().splitlines()]
+
+        def refused(rows, word, *options):
+            path = self.folder / "edited.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            text = io.StringIO()
+            with contextlib.redirect_stderr(text), contextlib.redirect_stdout(text):
+                got = a.main(["run", "--port", "1", "--seed", str(SEED), "--skip-selfcheck", "--only", str(path),
+                              "--output", str(self.folder / "refused.jsonl"), *options])
+            self.assertEqual(got, 2)
+            self.assertIn(word, text.getvalue())
+        refused(rows, "made with seed", "--seed", "1")
+        refused(rows, "made with kinds", "--kinds", "fix")
+        refused(rows[:-1], "did not end properly")
+        refused(rows[:-1] + [dict(rows[-1], notes=["interrupted"])], "did not end properly")
+        refused([dict(r, sha="0" * 64) if r["type"] == "task" else r for r in rows], "not the one in this bank")
+        refused(rows, "no sampling", "--attempt", "1", "--temperature", "0")
+        listed = dict(a.unsolved(source), type="list")
+        for task in listed["tasks"]:
+            del task["used_s"]
+        refused([listed], "time that each first try used", "--total-budget", "9")
+        self.assertFalse((self.folder / "refused.jsonl").exists())
+
+    def test_cut_off_tasks_are_not_failures(self):
+        self.load([self.serve(lambda *_: dict(calls=[call("list_files")], stall=5))], "--duration", "0.3", "--grace", "0.3")
+        got = a.unsolved(self.folder / "out-1.jsonl")
+        self.assertEqual((got["cut"], got["tasks"]), (1, []))
+
+    def test_total_budget_ends_the_second_try(self):
+        self.load([self.serve(solver("careless"))], "--tasks", "2")
+        path = self.folder / "out-1.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        rows = [dict(r, wall_s=100.0 if r["order"] else 99.4) if r["type"] == "task" else r for r in rows]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        start = time.monotonic()
+        tasks, _ = self.load([self.serve(lambda *_: dict(calls=[call("list_files")], stall=5))], "--only", str(path), "--total-budget", "100")
+        self.assertLess(time.monotonic() - start, 4)
+        self.assertEqual([t["failure"] for t in tasks], ["timeout"] * 2)
+        self.assertGreaterEqual(tasks[0]["work_s"], 0.55)       # The time until the end counts, also without a result.
+        self.assertEqual((tasks[1]["budget_s"], tasks[1]["tokens_out"]), (0, 0))
+
+    def test_tests_and_retries_use_up_the_budget(self):
+        tasks, _ = self.load([self.serve(lambda *_: dict(calls=[call("run_tests"), call("finish", summary="done")]))],
+                             "--tasks", "1", "--tool-delay", "0.8", "--task-timeout", "0.7")
+        self.assertEqual((tasks[0]["failure"], tasks[0]["hidden"], tasks[0]["test_runs"]), ("timeout", None, 1))
+        tasks, _ = self.load([self.serve(lambda *_: dict(status=503, headers={"Retry-After": "0.2"}))], "--tasks", "1", "--task-timeout", "0.7")
+        self.assertEqual(tasks[0]["failure"], "timeout")
+        self.assertTrue(0.6 < tasks[0]["work_s"] < 2)
+
+    def test_cap_on_test_timeouts(self):
+        slow, quick = dict(stopped="the program ended before the tests did", seconds=10.0), dict(stopped=None, seconds=0.1)
+        self.assertTrue(a.ran_out(slow) and a.ran_out(dict(stopped="wall-clock timeout", seconds=1.0)))
+        self.assertFalse(a.ran_out(quick) or a.ran_out(dict(slow, seconds=0.2)) or a.ran_out(dict(quick, seconds=9.9)))
+
+        def load(pattern, *options):
+            results = iter(pattern)
+            with mock.patch.object(a, "run_visible", lambda root: (slow if next(results) == "s" else quick, "FAILED")):
+                tasks, _ = self.load([self.serve(lambda *_: dict(calls=[call("run_tests")]))], "--tasks", "1", "--max-steps", "6", *options)
+            return tasks[0]
+        task = load("ssssss")
+        self.assertEqual((task["failure"], task["test_runs"]), ("step-limit", 6))
+        self.assertEqual([r for r in self.rows if r["type"] == "cap"], [])
+        task = load("ssqsssss", "--max-test-timeouts", "3")
+        self.assertEqual((task["failure"], task["test_runs"], task["test_timeouts"]), ("test-timeouts", 6, 3))
+        self.assertIsNotNone(task["hidden"])
+        self.assertEqual([(r["task"], r["test_timeouts"]) for r in self.rows if r["type"] == "cap"], [(task["task"], 3)])
+        self.assertIn("CAP: 3 test runs in a row", self.printed)
+        self.assertEqual(a.summarize(self.rows)["failures"], {"test-timeouts": 1})
+        self.assertEqual(load("sqsqsq", "--max-test-timeouts", "2")["failure"], "step-limit")
+
+    def test_real_endless_code_hits_the_cap(self):
+        def script(server, body, turn):
+            name = next(p for p in task_of(body).files if not p.startswith("test_") and p.endswith(".py"))
+            return dict(calls=[call("write_file", path=name, content="while True: pass\n") if turn == 0 else call("run_tests")])
+        with mock.patch.dict(a.LIMITS, cpu=1):
+            tasks, _ = self.load([self.serve(script)], "--tasks", "1", "--kinds", "implement", "--max-test-timeouts", "2")
+        self.assertEqual((tasks[0]["failure"], tasks[0]["steps"]), ("test-timeouts", 3))
+
+    def test_context_error_of_llama_cpp(self):
+        text = "request (9000 tokens) exceeds the available context size (8192 tokens), try increasing it"
+        body = json.dumps(dict(code=400, message=text, type="exceed_context_size_error"))
+        tasks, _ = self.load([self.serve(lambda *_: dict(status=400, text=body))], "--tasks", "4")
+        self.assertEqual([t["failure"] for t in tasks], ["context"] * 4)
+
     def test_keep(self):
         tasks, _ = self.load([self.serve(solver())], "--tasks", "1", "--keep", str(self.folder / "kept"))
         kept = self.folder / "kept" / f"0000-{tasks[0]['task']}"
