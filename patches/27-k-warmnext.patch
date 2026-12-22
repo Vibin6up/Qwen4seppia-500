@@ -35,25 +35,25 @@
  
  #include <cuda_bf16.h>
  #include <cuda_fp16.h>
-@@ -1545,7 +1546,7 @@
-     acc[3] = fmaf(ds1, fmaf(dw1, static_cast<float>(s[3]), dm1 * static_cast<float>(h[3])), acc[3]);
- }
+@@ -1547,7 +1548,7 @@
  
+ // q8_qs and q8_ds can be the memory that mix_qs_out and mix_ds_out are written to (run_hc_mix uses slot 0 for
+ // both), so those four pointers are not declared __restrict__.
 -template <weights::DenseFormat Fmt, l2::Evict Evict, int M, int U, bool Pack>
 +template <weights::DenseFormat Fmt, l2::Evict Evict, int M, int U, bool Pack, bool Warm>
  __global__ void __launch_bounds__(256, 2)
- hcpair28(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
-          const float2* __restrict__ q8_ds, float* __restrict__ split_partial,
-@@ -1555,7 +1556,7 @@
+ hcpair28(const uint8_t* __restrict__ w_tiles, const int32_t* q8_qs,
+          const float2* q8_ds, float* __restrict__ split_partial,
+@@ -1557,7 +1558,7 @@
           const __nv_bfloat16* __restrict__ xn, uint16_t* __restrict__ mix_out,
           uint16_t* __restrict__ tap_out, std::size_t tap_row_elems, std::size_t tap_col_offset,
-          int32_t* __restrict__ mix_qs_out, float2* __restrict__ mix_ds_out,
+          int32_t* mix_qs_out, float2* mix_ds_out,
 -         uint8_t* __restrict__ pack_qs, float* __restrict__ pack_ds) {
 +         uint8_t* __restrict__ pack_qs, float* __restrict__ pack_ds, l2::WarmSpan warm) {
      constexpr int silu_rows = 256;
      const int bx = static_cast<int>(blockIdx.x);
      const int sk = static_cast<int>(blockIdx.y);
-@@ -1674,7 +1675,14 @@
+@@ -1676,7 +1677,14 @@
      }
  
      const int qblk = sk * static_cast<int>(gridDim.x) + bx;
@@ -69,7 +69,7 @@
  
      // From here on this is s8tc_gated_mix_kernel with BT = 1, 256 columns and four groups of 2048.
      constexpr auto k_up = weights::DenseFormat::q6_k;
-@@ -2641,19 +2649,25 @@
+@@ -2643,19 +2651,25 @@
      float2* ds_o = us.emit_q8 ? q8_ds_out : nullptr;
      if (m == 4) {
          dispatch_bool(pack, [&](auto pack_c) {

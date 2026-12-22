@@ -56,7 +56,7 @@
      return m >= 1 && m <= k_q8_max_m && dp4a_eligible(w_gate) && dp4a_eligible(w_up) &&
 --- a/src/kernels/dense/s8tc.cu
 +++ b/src/kernels/dense/s8tc.cu
-@@ -1332,6 +1332,274 @@
+@@ -1332,6 +1332,276 @@
      }
  }
  
@@ -120,16 +120,18 @@
 +    acc[3] = fmaf(ds1, fmaf(dw1, static_cast<float>(s[3]), dm1 * static_cast<float>(h[3])), acc[3]);
 +}
 +
++// q8_qs and q8_ds can be the memory that mix_qs_out and mix_ds_out are written to (run_hc_mix uses slot 0 for
++// both), so those four pointers are not declared __restrict__.
 +template <weights::DenseFormat Fmt, l2::Evict Evict, int M, int U>
 +__global__ void __launch_bounds__(256, 2)
-+hcpair28(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
-+         const float2* __restrict__ q8_ds, float* __restrict__ split_partial,
++hcpair28(const uint8_t* __restrict__ w_tiles, const int32_t* q8_qs,
++         const float2* q8_ds, float* __restrict__ split_partial,
 +         uint32_t* __restrict__ split_done, float* __restrict__ tail_out,
 +         int32_t* q8_qs_out, float2* q8_ds_out, int rows, int tail_rows, float pre_scale,
 +         float tail_scale, const uint8_t* __restrict__ up_tiles,
 +         const __nv_bfloat16* __restrict__ xn, uint16_t* __restrict__ mix_out,
 +         uint16_t* __restrict__ tap_out, std::size_t tap_row_elems, std::size_t tap_col_offset,
-+         int32_t* __restrict__ mix_qs_out, float2* __restrict__ mix_ds_out) {
++         int32_t* mix_qs_out, float2* mix_ds_out) {
 +    constexpr int silu_rows = 256;
 +    const int bx = static_cast<int>(blockIdx.x);
 +    const int sk = static_cast<int>(blockIdx.y);
@@ -331,7 +333,7 @@
  template <weights::DenseFormat Fmt, l2::Evict Evict>
  __global__ void __launch_bounds__(256)
  s8tc_silu_q8_fused_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
-@@ -2173,6 +2441,46 @@
+@@ -2173,6 +2443,46 @@
      CUDA_CHECK(cudaGetLastError());
  }
  
@@ -406,7 +408,7 @@
  #include <cstring>
  #include <string>
  #include <initializer_list>
-@@ -37,6 +38,17 @@
+@@ -33,6 +34,17 @@
  namespace seppia::models::qwen4 {
  namespace {
  
@@ -424,7 +426,7 @@
  bool prepare_shared_x(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
                        std::initializer_list<const weights::Dense*> ws) {
      if (c.is_measuring() || x.rows <= 0 || x.rows > kernels::dense::k_max_decode_m) return false;
-@@ -618,6 +630,32 @@
+@@ -614,6 +626,32 @@
      const int lo_q8_slot = (use_fused_down || use_fused_up) ? 1 : 0;
      bool lo_q8 = false;
      nn::Tensor<__nv_bfloat16> lo{nullptr, tokens, hc_lowrank};

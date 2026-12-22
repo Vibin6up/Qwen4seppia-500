@@ -24,7 +24,7 @@
     if(w!=4&&w!=8)std::abort();
 --- a/src/models/qwen4/forward.cpp
 +++ b/src/models/qwen4/forward.cpp
-@@ -28,8 +28,12 @@
+@@ -29,8 +29,12 @@
  #include <string>
  #include <initializer_list>
  #include <optional>
@@ -37,7 +37,7 @@
  namespace seppia::models::qwen4 {
  namespace {
  
-@@ -1822,7 +1826,7 @@
+@@ -1860,7 +1864,7 @@
              stage_ple_from_history(tok_span);
              state_->ple_ready_event.wait(stream_.get());
          }
