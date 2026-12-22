@@ -6,6 +6,10 @@ verification path is exercised beyond the 2,048-token point where sparse attenti
 A reply is graded line by line against the register itself. No other arm is needed as a
 reference, and two arms can also be compared with each other.
 
+A second task rewrites a settings file over three turns. Unchanged lines are copied in long
+accepted runs while changed lines are not, and each later turn must copy from the newest
+version in the model's own earlier reply, not from the older one in the prompt.
+
   python3 tools/copycheck.py run OUT.jsonl --port 18500
   python3 tools/copycheck.py grade OUT.jsonl [OTHER.jsonl]
 """
@@ -47,6 +51,42 @@ def cases(seeds=(1, 2)):
     return [(f"{size}-{seed}", *case(size, span, seed)) for size, span in zip(SIZES, SPANS) for seed in seeds]
 
 
+CHAINS = (120, 300)           # lines in the settings file: about 1.7K and 4K prompt tokens at the first turn
+BODY = dict(model="qwen4-35b-a3b", temperature=0, reasoning_effort="none", stream=True,
+            stream_options={"include_usage": True})
+
+
+def chain(size, seed):
+    """Three turns as (user text, expected reply lines). Changes accumulate on the true file."""
+    rng = random.Random(f"copycheck-edit-{seed}-{size}")
+
+    def value():
+        return f"{rng.choice(WORDS)}-{rng.choice(WORDS)}-{rng.randrange(100):02}"
+
+    lines = [f"setting_{j:04} = {value()}" for j in range(size)]
+    original = "\n".join(lines)
+    first = rng.randrange(size // 3, size // 2)
+    span = range(first, first + 40)           # the third turn asks for this part again
+    outside = sorted(set(range(size)) - set(span))
+    asks = ("Settings file.\n" + original + "\n\nApply these changes and then write out the complete file, "
+            "every line in order, with nothing before or after it:\n",
+            "Apply these further changes to the file you just wrote and write out the complete file again "
+            "in the same way:\n")
+    turns = []
+    for ask in asks:
+        changes = []
+        for j in sorted(rng.sample(outside, 3) + rng.sample(list(span), 2)):
+            new = value()
+            while lines[j].endswith(" " + new):
+                new = value()
+            lines[j] = f"setting_{j:04} = {new}"
+            changes.append(f"- setting_{j:04} becomes {new}")
+        turns.append((ask + "\n".join(changes), list(lines)))
+    turns.append((f"Now write out only lines setting_{span[0]:04} through setting_{span[-1]:04} of the current file, "
+                  f"exactly, with nothing before or after them.", [lines[j] for j in span]))
+    return turns
+
+
 def grade(answer, want):
     """Exact comparison by line. Returns counts and the first wrong line index."""
     got = [line.rstrip() for line in answer.strip().splitlines()]
@@ -72,15 +112,20 @@ def report(paths):
         print(f"{path}: {ok}/{len(rows)} exact replies, {wrong} wrong lines of {sum(r['grade']['lines'] for r in rows)}")
         for r in rows:
             g = r["grade"]
-            print(f"  {r['name']:>8} prompt={r['prompt']:>6} n={r['n']:>5} wrong={g['wrong']:>3} first_wrong={g['first_wrong']} "
+            print(f"  {r['stage']:>4} {r['name']:>10} prompt={r['prompt']:>6} n={r['n']:>5} wrong={g['wrong']:>3} first_wrong={g['first_wrong']} "
                   f"extra={g['extra']} total_ok={g['total_ok']} finish={r['finish']} decode={r['decode'] and round(r['decode'], 1)}")
     if len(arms) == 2:
-        both = {r["name"]: r for r in arms[1]}
+        both = {(r["stage"], r["name"], r["lap"]): r for r in arms[1]}
         for r in arms[0]:
-            other = both.get(r["name"])
-            if other and r["request_sha"] == other["request_sha"]:
-                at = divergence(r["answer"], other["answer"])
-                print(f"  {r['name']:>8} identical" if at is None else f"  {r['name']:>8} differs at character {at} of {len(r['answer'])}")
+            other = both.get((r["stage"], r["name"], r["lap"]))
+            label = f"  {r['stage']:>4} {r['name']:>10} lap {r['lap']}"
+            if other is None:
+                continue
+            if r["request_sha"] != other["request_sha"]:
+                print(label, "different request (earlier replies differed)")
+                continue
+            at = divergence(r["answer"], other["answer"])
+            print(label, "identical" if at is None else f"differs at character {at} of {len(r['answer'])}")
     return arms
 
 
@@ -97,13 +142,26 @@ if __name__ == "__main__":
     else:
         args.files[0].parent.mkdir(exist_ok=True, parents=True)
         with args.files[0].open("x") as out:
-            first = True
+            def send(stage, name, body, want, lap):
+                row = bench2.run(args.port, stage, name, body, None, timeout=900,
+                                 start_at=args.start_at if state["first"] else None)
+                state["first"] = False
+                row.update(lap=lap, grade=grade(row["answer"], want))
+                print(json.dumps(row), file=out, flush=True)
+                print(lap, stage, name, row["prompt"], row["n"], row["grade"], flush=True)
+                return row
+
+            state = dict(first=True)
             for lap in range(args.repeat):
                 for name, body, want in cases():
-                    row = bench2.run(args.port, "copy", name, body, None, timeout=600,
-                                     start_at=args.start_at if first else None)
-                    first = False
-                    row.update(lap=lap, grade=grade(row["answer"], want))
-                    print(json.dumps(row), file=out, flush=True)
-                    print(lap, name, row["prompt"], row["n"], row["grade"], flush=True)
+                    send("copy", name, body, want, lap)
+                for size in CHAINS:
+                    for seed in (1, 2):
+                        messages = []
+                        for turn, (text, want) in enumerate(chain(size, seed)):
+                            messages.append(dict(role="user", content=text))
+                            body = dict(BODY, max_tokens=len(want) * 20 + 64, messages=list(messages))
+                            row = send("edit", f"{size}-{seed}-t{turn + 1}", body, want, lap)
+                            # The model's real reply becomes history, as it would in a session.
+                            messages.append(dict(role="assistant", content=row["answer"]))
         report(args.files[:1])

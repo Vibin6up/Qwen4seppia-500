@@ -108,7 +108,7 @@ def digest_events(rec, events, expected=None):
 
 def run(port, stage, name, body, expected, **kw):
     rec, events = post(port, body, **kw)
-    rec.update(stage=stage, name=name)
+    rec.update(stage=stage, name=name, t=time.time())   # wall clock at the end, to align GPU telemetry
     if "payload" in rec:
         payload = rec.pop("payload")
         choice = payload["choices"][0]

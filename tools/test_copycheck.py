@@ -33,6 +33,29 @@ class Copy(unittest.TestCase):
         self.assertEqual(chatty["extra"], 1)
         self.assertFalse(copycheck.grade("", want)["ok"])
 
+    def test_chain(self):
+        self.assertEqual(json.dumps(copycheck.chain(120, 1)), json.dumps(copycheck.chain(120, 1)))
+        for size in copycheck.CHAINS:
+            (ask1, want1), (ask2, want2), (ask3, want3) = copycheck.chain(size, 2)
+            original = ask1.split("\n\n")[0].splitlines()[1:]
+            self.assertEqual((len(original), len(want1), len(want2), len(want3)), (size, size, size, 40))
+            first = [i for i in range(size) if original[i] != want1[i]]
+            second = [i for i in range(size) if want1[i] != want2[i]]
+            self.assertEqual((len(first), len(second)), (5, 5))
+            for i in first:      # every change is named in the request and really changes the line
+                self.assertIn(f"- setting_{i:04} becomes {want1[i].split(' = ')[1]}", ask1)
+            for i in second:
+                self.assertIn(f"- setting_{i:04} becomes {want2[i].split(' = ')[1]}", ask2)
+            self.assertNotIn("Settings file.", ask2)
+            start = int(want3[0][8:12])
+            self.assertEqual(want3, want2[start:start + 40])
+            # The third turn covers lines changed in both earlier turns, so a stale copy is detectable.
+            self.assertEqual(sum(start <= i < start + 40 for i in first), 2)
+            self.assertEqual(sum(start <= i < start + 40 for i in second), 2)
+            stale = copycheck.grade("\n".join(original[start:start + 40]), want3)
+            self.assertFalse(stale["ok"])
+            self.assertGreaterEqual(stale["wrong"], 2)
+
     def test_divergence(self):
         self.assertIsNone(copycheck.divergence("abc", "abc"))
         self.assertEqual(copycheck.divergence("abcd", "abXd"), 2)
