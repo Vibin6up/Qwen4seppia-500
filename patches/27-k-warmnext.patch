@@ -1,0 +1,297 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -626,6 +626,7 @@
+     seppia_add_test(l0 kernels_hcpair tests/l0/kernels_hcpair.cpp seppia_kernels_dense seppia_gpu_cuda)
+     seppia_add_test(l0 kernels_uppack tests/l0/kernels_uppack.cpp seppia_kernels_dense seppia_kernels_moe seppia_gpu_cuda)
+     seppia_add_test(l0 kernels_warmhc tests/l0/kernels_warmhc.cpp seppia_model_qwen4 seppia_kernels_dense seppia_gpu_cuda)
++    seppia_add_test(l0 kernels_warmnext tests/l0/kernels_warmnext.cpp seppia_kernels_dense seppia_gpu_cuda)
+     seppia_add_test(l0 kernels_moe_experts tests/l0/kernels_moe_experts.cpp seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)
+     seppia_add_test(l0 kernels_moe_lora tests/l0/kernels_moe_lora.cpp seppia_nn seppia_kernels_moe seppia_gpu_cuda)
+     seppia_add_test(l0 kernels_moe_cache tests/l0/kernels_moe_cache.cpp seppia_kernels_moe seppia_gpu_cuda)
+--- a/src/kernels/dense/dense.h
++++ b/src/kernels/dense/dense.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include "kernels/common/warm.h"
+ #include "seppia/edit_visit.h"
+ #include "seppia/gpu_facts.h"
+ #include "seppia/types.h"
+@@ -118,6 +119,7 @@
+     std::size_t tap_row_elems = 0;
+     std::size_t tap_col_offset = 0;
+     bool emit_pack = false;    // with emit_q8: also write expert_pack() for moe::up_packed
++    l2::WarmSpan warm{};       // gemv_hc_pair only: requested by the blocks that have no mix work
+ };
+ static_assert(std::is_trivially_copyable_v<GatedMixSpec>);
+ static_assert(!std::is_polymorphic_v<GatedMixSpec>);
+--- a/src/kernels/dense/s8tc.cu
++++ b/src/kernels/dense/s8tc.cu
+@@ -8,6 +8,7 @@
+ #include "kernels/common/fp8x.cuh"
+ #include "kernels/common/quant_blocks.cuh"
+ #include "kernels/common/topk.cuh"
++#include "kernels/common/warm.cuh"
+ 
+ #include <cuda_bf16.h>
+ #include <cuda_fp16.h>
+@@ -1545,7 +1546,7 @@
+     acc[3] = fmaf(ds1, fmaf(dw1, static_cast<float>(s[3]), dm1 * static_cast<float>(h[3])), acc[3]);
+ }
+ 
+-template <weights::DenseFormat Fmt, l2::Evict Evict, int M, int U, bool Pack>
++template <weights::DenseFormat Fmt, l2::Evict Evict, int M, int U, bool Pack, bool Warm>
+ __global__ void __launch_bounds__(256, 2)
+ hcpair28(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
+          const float2* __restrict__ q8_ds, float* __restrict__ split_partial,
+@@ -1555,7 +1556,7 @@
+          const __nv_bfloat16* __restrict__ xn, uint16_t* __restrict__ mix_out,
+          uint16_t* __restrict__ tap_out, std::size_t tap_row_elems, std::size_t tap_col_offset,
+          int32_t* __restrict__ mix_qs_out, float2* __restrict__ mix_ds_out,
+-         uint8_t* __restrict__ pack_qs, float* __restrict__ pack_ds) {
++         uint8_t* __restrict__ pack_qs, float* __restrict__ pack_ds, l2::WarmSpan warm) {
+     constexpr int silu_rows = 256;
+     const int bx = static_cast<int>(blockIdx.x);
+     const int sk = static_cast<int>(blockIdx.y);
+@@ -1674,7 +1675,14 @@
+     }
+ 
+     const int qblk = sk * static_cast<int>(gridDim.x) + bx;
+-    if (qblk >= k_pair_mix) return;
++    if (qblk >= k_pair_mix) {
++        // No mix work here. Request what the kernel after this one reads first (HF_K_WARMNEXT).
++        if constexpr (Warm) {
++            const int spare = static_cast<int>(gridDim.x * gridDim.y) - k_pair_mix;
++            l2::warm_l2(warm, (qblk - k_pair_mix) * 256 + tid, spare * 256);
++        }
++        return;
++    }
+ 
+     // From here on this is s8tc_gated_mix_kernel with BT = 1, 256 columns and four groups of 2048.
+     constexpr auto k_up = weights::DenseFormat::q6_k;
+@@ -2641,19 +2649,25 @@
+     float2* ds_o = us.emit_q8 ? q8_ds_out : nullptr;
+     if (m == 4) {
+         dispatch_bool(pack, [&](auto pack_c) {
+-            hcpair28<weights::DenseFormat::q8_0, l2::Evict::first, 4, 4,
+-                     std::decay_t<decltype(pack_c)>::value><<<grid, 256, 0, stream>>>(
+-                wd, q8_qs, q8_ds, split_partial, split_done, tail_out, lo_qs, lo_ds, down.rows,
+-                ds.tail_rows, ds.pre_scale, ds.tail_scale, wu, xn, out_bf16, tap,
+-                us.tap_row_elems, us.tap_col_offset, qs_o, ds_o, pack_qs, pack_ds);
++            dispatch_bool(us.warm.data != nullptr, [&](auto warm_c) {
++                hcpair28<weights::DenseFormat::q8_0, l2::Evict::first, 4, 4,
++                         std::decay_t<decltype(pack_c)>::value,
++                         std::decay_t<decltype(warm_c)>::value><<<grid, 256, 0, stream>>>(
++                    wd, q8_qs, q8_ds, split_partial, split_done, tail_out, lo_qs, lo_ds, down.rows,
++                    ds.tail_rows, ds.pre_scale, ds.tail_scale, wu, xn, out_bf16, tap,
++                    us.tap_row_elems, us.tap_col_offset, qs_o, ds_o, pack_qs, pack_ds, us.warm);
++            });
+         });
+     } else {
+         dispatch_bool(pack, [&](auto pack_c) {
+-            hcpair28<weights::DenseFormat::q8_0, l2::Evict::first, 8, 1,
+-                     std::decay_t<decltype(pack_c)>::value><<<grid, 256, 0, stream>>>(
+-                wd, q8_qs, q8_ds, split_partial, split_done, tail_out, lo_qs, lo_ds, down.rows,
+-                ds.tail_rows, ds.pre_scale, ds.tail_scale, wu, xn, out_bf16, tap,
+-                us.tap_row_elems, us.tap_col_offset, qs_o, ds_o, pack_qs, pack_ds);
++            dispatch_bool(us.warm.data != nullptr, [&](auto warm_c) {
++                hcpair28<weights::DenseFormat::q8_0, l2::Evict::first, 8, 1,
++                         std::decay_t<decltype(pack_c)>::value,
++                         std::decay_t<decltype(warm_c)>::value><<<grid, 256, 0, stream>>>(
++                    wd, q8_qs, q8_ds, split_partial, split_done, tail_out, lo_qs, lo_ds, down.rows,
++                    ds.tail_rows, ds.pre_scale, ds.tail_scale, wu, xn, out_bf16, tap,
++                    us.tap_row_elems, us.tap_col_offset, qs_o, ds_o, pack_qs, pack_ds, us.warm);
++            });
+         });
+     }
+     CUDA_CHECK(cudaGetLastError());
+--- a/src/models/qwen4/forward.cpp
++++ b/src/models/qwen4/forward.cpp
+@@ -90,6 +90,25 @@
+     return h;
+ }
+ 
++// HF_K_WARMNEXT, with HF_K_HCPAIR: the pair requests the router (1), or also the first tiles of the
++// attention input projection (2).
++int warm_next_level() noexcept {
++    static const int level = kernel_level("HF_K_WARMNEXT");
++    return level;
++}
++
++// The first four tiles of each 16-row strip: what the one-strip-per-block projection kernels load first.
++kernels::l2::WarmSpan warm_strip_heads(const weights::Dense& w) {
++    kernels::l2::WarmSpan s = warm_matrix(w);
++    const int tiles = w.cols / 32;
++    if (s.data == nullptr || tiles <= 4) return {};
++    s.head_bytes = static_cast<int>(s.row_bytes / static_cast<std::size_t>(tiles)) * 4;
++    return s;
++}
++
++// What follows the HC mix about to be emitted. Set by run_layer, used once.
++thread_local kernels::l2::WarmSpan warm_after_mix;
++
+ // Weights that follow the expert part of the layer being emitted. Set by run_layer, used once.
+ thread_local HcWarm warm_after_moe;
+ 
+@@ -629,6 +648,7 @@
+     const int hc_lowrank = model_.hc_lowrank > 0 ? model_.hc_lowrank : k_hc_lowrank;
+     const int hc_dim = hc_count * hidden;
+     x_q8_ready = false;
++    const kernels::l2::WarmSpan warm_mix = std::exchange(warm_after_mix, kernels::l2::WarmSpan{});
+ 
+     auto mixed = c.alloc<__nv_bfloat16>(tokens, hidden);
+     auto tmp = c.scope();
+@@ -697,6 +717,7 @@
+         mix.q8_out_slot = 0;
+         mix.emit_q8 = emit_x_q8;
+         mix.emit_pack = want_pack;
++        mix.warm = warm_mix;
+         if (taps != nullptr && num_taps > 0 && tap_slot >= 0 && tap_slot < num_taps) {
+             mix.tap_out = taps;
+             mix.tap_row_elems = static_cast<std::size_t>(num_taps) * hidden;
+@@ -1736,6 +1757,9 @@
+                                     lw.gdn.qkv_z.data ? nullptr : &lw.gdn.z,
+                                     lw.gdn.ba.data ? &lw.gdn.ba : &lw.gdn.b}));
+         bool x_q8_ready = false;
++        if (warm_next_level() == 2 && !is_prefill) {
++            warm_after_mix = warm_strip_heads(lw.full_attn ? lw.qsa.qkv : lw.gdn.qkv_z);
++        }
+         auto x = run_hc_mix(c, lw.hc_attn, hc_state,
+                             hc_norm_valid ? nn::Tensor<const __nv_bfloat16>(hc_norm)
+                                           : nn::Tensor<const __nv_bfloat16>{},
+@@ -1782,6 +1806,11 @@
+                              tokens, lw.moe.experts,
+                              nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths),
+                              nn::moe_shape(model_));
++        if (warm_next_level() != 0 && !is_prefill && lw.moe.router_w != nullptr) {
++            const kernels::moe::Shape sh = nn::moe_shape(model_);
++            const std::size_t row = static_cast<std::size_t>(sh.hidden) * sizeof(uint16_t);
++            warm_after_mix = {lw.moe.router_w, row, sh.experts, static_cast<int>(row)};
++        }
+         auto x = run_hc_mix(c, lw.hc_mlp, hc_state, hc_norm, inj.data, hc_q8_valid, want_mlp_q8,
+                             nullptr, 0, -1, x_q8_ready);
+         pack_link.want = false;
+--- /dev/null
++++ b/tests/l0/kernels_warmnext.cpp
+@@ -0,0 +1,121 @@
++// The HC pair with requests for the next kernel against the plain pair, bit for bit (HF_K_WARMNEXT), and
++// cold-weight timings of the pair followed by the router or an input projection. Needs one CUDA GPU.
++#include "warm_common.h"
++
++#include "nn/moe.h"
++
++using namespace seppia;
++using namespace seppia::test::l0;
++
++int main() {
++    if (skip_without_gpu()) return seppia::test::k_skip_code;
++    return seppia::test::run("kernels_warmnext", [] {
++        GpuContext ctx;
++        const Stream s = ctx.stream.get();
++        LockGen gen(20261225);
++        dense::q8_1_prewarm_scratch(s);
++        ctx.sync();
++        const Tiles down = make_tiles<kernels::BlockQ8_0>(gen, 260, k_hc, 32,
++                                                          weights::DenseFormat::q8_0, 2e-4f, s);
++        const Tiles up = make_tiles<kernels::BlockQ6_K>(gen, k_hc, k_lo, 256,
++                                                        weights::DenseFormat::q6_k, 2e-5f, s);
++        const Tiles qkvz = make_tiles<kernels::BlockQ5_K>(gen, 12288, k_hidden, 256,
++                                                          weights::DenseFormat::q5_k, 2e-5f, s);
++        DeviceArray<uint16_t> router_w(to_bf16(gen.vec(256u * k_hidden, 0.02f)));
++        DeviceArray<uint16_t> extra_w(to_bf16(gen.vec(k_hidden, 0.02f)));
++        const kernels::l2::WarmSpan router_span{router_w.get(), k_hidden * 2u, 256, k_hidden * 2};
++        DeviceArray<uint16_t> xn(to_bf16(gen.vec(8u * k_hc, 2.0f)));
++        DeviceArray<uint16_t> out(8u * k_hidden);
++        DeviceArray<float> tail(8u * 32);
++        HcSpecs h = hc_specs();
++        int bad = 0, runs = 0;
++        for (int m : {4, 8}) {
++            for (int tail_rows : {4, 0}) {
++                weights::Dense d = down.w;
++                d.rows = k_lo + tail_rows;
++                h.down.tail_rows = tail_rows;
++                std::vector<uint16_t> ref_out;
++                std::vector<uint32_t> ref_rest;
++                for (int rep = 0; rep < 41; ++rep) {
++                    h.up.warm = rep == 0 ? kernels::l2::WarmSpan{}
++                                         : (rep % 2 ? router_span : span_of(qkvz.w, 4));
++                    out.zero(s);
++                    tail.zero(s);
++                    dense::prepare_q8_1(xn.get(), m, k_hc, false, s, 0);
++                    SEPPIA_TEST_CHECK(dense::gemv_hc_pair(
++                        xn.get(), m, d, up.w, h.down, h.up, tail_rows > 0 ? tail.get() : nullptr,
++                        out.get(), ctx.facts, ctx.paths, s));
++                    ctx.sync();
++                    const auto o = out.download();
++                    std::vector<uint32_t> rest = peek<uint32_t>(tail.get(), 8u * 32);
++                    for (int slot : {0, 1}) {
++                        const auto q = dense::q8_1_scratch(slot);
++                        const std::size_t cols = slot == 0 ? k_hidden : k_lo;
++                        const auto a = peek<uint32_t>(q.qs, m * cols / 4);
++                        const auto b = peek<uint32_t>(q.ds, m * (cols / 32) * 2);
++                        rest.insert(rest.end(), a.begin(), a.end());
++                        rest.insert(rest.end(), b.begin(), b.end());
++                    }
++                    if (rep == 0) {
++                        ref_out = o;
++                        ref_rest = rest;
++                        continue;
++                    }
++                    ++runs;
++                    bad += o == ref_out && rest == ref_rest ? 0 : 1;
++                }
++            }
++        }
++        std::printf("warmnext: %d of %d comparisons differ\n", bad, runs);
++
++        h = hc_specs();
++        const auto downs = clones(down, k_sets);
++        const auto ups = clones(up, k_sets);
++        const auto projs = clones(qkvz, 8);
++        std::vector<DeviceArray<uint16_t>> routers;
++        for (int i = 0; i < k_sets; ++i) routers.emplace_back(router_w.download());
++        DeviceArray<uint16_t> proj_out(8u * 12288), extra_out(8);
++        DeviceArray<int32_t> idx(64);
++        DeviceArray<float> wts(64), logits(8u * 256);
++        DeviceArray<uint32_t> counters(64);
++        for (int m : {4, 8}) {
++            const auto pair = [&](std::size_t k, const kernels::l2::WarmSpan& warm) {
++                h.up.warm = warm;
++                SEPPIA_TEST_CHECK(dense::gemv_hc_pair(xn.get(), m, downs[k].w, ups[k].w, h.down,
++                                                      h.up, tail.get(), out.get(), ctx.facts,
++                                                      ctx.paths, s));
++            };
++            const auto r = time_arms(s, 2, 2 * k_sets, [&](int arm, int i) {
++                const auto k = static_cast<std::size_t>(i % k_sets);
++                const void* w = routers[k].get();
++                pair(k, arm == 1 ? kernels::l2::WarmSpan{w, k_hidden * 2u, 256, k_hidden * 2}
++                                 : kernels::l2::WarmSpan{});
++                dense::Router c{};
++                c.x_bf16 = out.get();
++                c.m = m;
++                c.w_bf16 = w;
++                c.idx = idx.get();
++                c.wts = wts.get();
++                c.hidden = k_hidden;
++                c.experts = 256;
++                c.top_k = 8;
++                c.use_softmax = true;
++                c.extra_row_w_bf16 = extra_w.get();
++                c.extra_row_out_bf16 = extra_out.get();
++                c.workspace = dense::Workspace{logits.get(), logits.bytes(), counters.get(),
++                                               counters.bytes()};
++                dense::router(c, ctx.facts, ctx.paths, s);
++            });
++            const auto p = time_arms(s, 2, 2 * k_sets, [&](int arm, int i) {
++                const auto k = static_cast<std::size_t>(i % k_sets);
++                const weights::Dense& w = projs[k % projs.size()].w;
++                pair(k, arm == 1 ? span_of(w, 4) : kernels::l2::WarmSpan{});
++                dense::gemv_bf16_prepared(out.get(), m, k_hidden, w, proj_out.get(), ctx.facts,
++                                          ctx.paths, s, 0);
++            });
++            std::printf("warmnext m=%d, cold, us: pair + router off %.2f on %.2f, "
++                        "pair + GDN projection off %.2f on %.2f\n", m, r[0], r[1], p[0], p[1]);
++        }
++        SEPPIA_TEST_CHECK(bad == 0);
++    });
++}

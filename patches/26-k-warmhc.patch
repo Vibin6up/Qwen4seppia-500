@@ -1,0 +1,616 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -625,6 +625,7 @@
+     seppia_add_test(l0 kernels_dense_gemv tests/l0/kernels_dense_gemv.cpp seppia_kernels_dense seppia_gpu_cuda seppia_models_common_host)
+     seppia_add_test(l0 kernels_hcpair tests/l0/kernels_hcpair.cpp seppia_kernels_dense seppia_gpu_cuda)
+     seppia_add_test(l0 kernels_uppack tests/l0/kernels_uppack.cpp seppia_kernels_dense seppia_kernels_moe seppia_gpu_cuda)
++    seppia_add_test(l0 kernels_warmhc tests/l0/kernels_warmhc.cpp seppia_model_qwen4 seppia_kernels_dense seppia_gpu_cuda)
+     seppia_add_test(l0 kernels_moe_experts tests/l0/kernels_moe_experts.cpp seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)
+     seppia_add_test(l0 kernels_moe_lora tests/l0/kernels_moe_lora.cpp seppia_nn seppia_kernels_moe seppia_gpu_cuda)
+     seppia_add_test(l0 kernels_moe_cache tests/l0/kernels_moe_cache.cpp seppia_kernels_moe seppia_gpu_cuda)
+--- /dev/null
++++ b/src/kernels/common/warm.cuh
+@@ -0,0 +1,35 @@
++#pragma once
++
++#include "kernels/common/warm.h"
++
++#include <cuda_runtime.h>
++
++#include <cstdint>
++
++namespace seppia::kernels::l2 {
++
++inline constexpr int k_warm_sector = 32;
++// Extra blocks that a small kernel adds to issue the requests.
++inline constexpr int k_warm_blocks = 64;
++
++// Share `worker` of `workers` threads. prefetch.global.L2 has no destination register, so a block can
++// finish while its requests are still in flight. Older targets request nothing.
++__device__ __forceinline__ void warm_l2(const WarmSpan& s, int worker, int workers) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    const int per_row = (s.head_bytes + k_warm_sector - 1) / k_warm_sector;
++    const int total = s.rows * per_row;
++    const auto* base = static_cast<const uint8_t*>(s.data);
++    for (int i = worker; i < total; i += workers) {
++        const int row = i / per_row;
++        const uint8_t* p = base + static_cast<std::size_t>(row) * s.row_bytes +
++                           static_cast<std::size_t>(i - row * per_row) * k_warm_sector;
++        asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
++    }
++#else
++    (void)s;
++    (void)worker;
++    (void)workers;
++#endif
++}
++
++}  // namespace seppia::kernels::l2
+--- /dev/null
++++ b/src/kernels/common/warm.h
+@@ -0,0 +1,19 @@
++#pragma once
++
++#include <cstddef>
++#include <type_traits>
++
++namespace seppia::kernels::l2 {
++
++// Memory that a later kernel will read, for an early request into L2. The request returns no data and
++// changes no value, so results cannot depend on it. The first head_bytes of each row are requested.
++struct WarmSpan {
++    const void* data = nullptr;
++    std::size_t row_bytes = 0;
++    int rows = 0;
++    int head_bytes = 0;    // at most row_bytes
++};
++static_assert(std::is_trivially_copyable_v<WarmSpan>);
++static_assert(!std::is_polymorphic_v<WarmSpan>);
++
++}  // namespace seppia::kernels::l2
+--- a/src/models/qwen4/forward.cpp
++++ b/src/models/qwen4/forward.cpp
+@@ -57,6 +57,42 @@
+ };
+ thread_local ExpertPackLink pack_link;
+ 
++// 0 off, 1 or 2 as documented at the use.
++int kernel_level(const char* name) noexcept {
++    const char* e = std::getenv(name);
++    return (e != nullptr && (e[0] == '1' || e[0] == '2') && e[1] == '\0') ? e[0] - '0' : 0;
++}
++
++// HF_K_WARMHC: the combine requests the next HC down weights (1), or down and up weights (2).
++int warm_hc_level() noexcept {
++    static const int level = kernel_level("HF_K_WARMHC");
++    return level;
++}
++
++// All bytes of an s8tc matrix. Empty for anything else.
++kernels::l2::WarmSpan warm_matrix(const weights::Dense& w) {
++    if (w.data == nullptr || w.layout != weights::DenseLayout::s8tc_16x32) return {};
++    const std::size_t bytes = kernels::dense::s8tc_matrix_bytes(w.format, w.rows, w.cols);
++    const int rows = (w.rows + 15) / 16;
++    const std::size_t row_bytes = bytes / static_cast<std::size_t>(rows);
++    return {w.data, row_bytes, rows, static_cast<int>(row_bytes)};
++}
++
++struct HcWarm {
++    kernels::l2::WarmSpan down{};
++    kernels::l2::WarmSpan up{};
++};
++
++HcWarm warm_hc(const HcWeights& hc) {
++    HcWarm h{};
++    h.down = warm_matrix(hc.has_merged_down_inject() ? hc.down_inject : hc.down);
++    if (warm_hc_level() == 2) h.up = warm_matrix(hc.up);
++    return h;
++}
++
++// Weights that follow the expert part of the layer being emitted. Set by run_layer, used once.
++thread_local HcWarm warm_after_moe;
++
+ bool hc_pair_on() noexcept {
+     static const bool on = kernel_switch("HF_K_HCPAIR");
+     return on;
+@@ -1476,6 +1512,7 @@
+     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
+     const kernels::moe::Shape shape = nn::moe_shape(model_);
+     next_hc_q8_ready = false;
++    const HcWarm warm = std::exchange(warm_after_moe, HcWarm{});
+ 
+     auto tmp = c.scope();
+ 
+@@ -1627,6 +1664,12 @@
+                     shared_out.data, shared_gate.data, inject_w, next_norm_w, hc_norm_out.data,
+                     tokens, hidden, hc_count, model_.rms_norm_eps, c.stream,
+                     emit_q8 ? q8.qs : nullptr, emit_q8 ? q8.ds : nullptr, cvec_dir);
++            } else if (warm.down.data != nullptr && emit_q8 && cvec_dir == nullptr &&
++                       kernels_q4::hc_post_combine_warm(
++                           hc_state.data, moe_acc.data, nullptr, shared_out.data, shared_gate.data,
++                           inject_w, next_norm_w, hc_norm_out.data, tokens, hidden, hc_count,
++                           model_.rms_norm_eps, c.stream, q8.qs, q8.ds, warm.down, warm.up)) {
++                next_hc_q8_ready = true;
+             } else {
+                 next_hc_q8_ready = kernels_q4::hc_post_combine(
+                     hc_state.data, moe_acc.data, nullptr, shared_out.data, shared_gate.data,
+@@ -1709,10 +1752,20 @@
+             const bool emit_mlp_q8 = !is_prefill && hc_down_is_dp4a(lw.hc_mlp, tokens);
+             const kernels::dense::Q8Scratch q8 =
+                 emit_mlp_q8 ? kernels::dense::q8_1_scratch() : kernels::dense::Q8Scratch{};
+-            hc_q8_valid = kernels_q4::hc_post_combine(
+-                hc_state.data, nullptr, attn_out.data, nullptr, nullptr, inj.data, lw.hc_mlp.norm,
+-                hc_norm.data, tokens, hidden, hc_count, model_.rms_norm_eps, c.stream,
+-                emit_mlp_q8 ? q8.qs : nullptr, emit_mlp_q8 ? q8.ds : nullptr);
++            const HcWarm warm =
++                (warm_hc_level() != 0 && emit_mlp_q8) ? warm_hc(lw.hc_mlp) : HcWarm{};
++            if (warm.down.data != nullptr &&
++                kernels_q4::hc_post_combine_warm(
++                    hc_state.data, nullptr, attn_out.data, nullptr, nullptr, inj.data,
++                    lw.hc_mlp.norm, hc_norm.data, tokens, hidden, hc_count, model_.rms_norm_eps,
++                    c.stream, q8.qs, q8.ds, warm.down, warm.up)) {
++                hc_q8_valid = true;
++            } else {
++                hc_q8_valid = kernels_q4::hc_post_combine(
++                    hc_state.data, nullptr, attn_out.data, nullptr, nullptr, inj.data,
++                    lw.hc_mlp.norm, hc_norm.data, tokens, hidden, hc_count, model_.rms_norm_eps,
++                    c.stream, emit_mlp_q8 ? q8.qs : nullptr, emit_mlp_q8 ? q8.ds : nullptr);
++            }
+         }
+         hc_norm_valid = true;
+     }
+@@ -1738,6 +1791,14 @@
+         const float* const cvec_dir =
+             (mlp_edit.has_steer() && !cvec_project) ? mlp_edit.steer_vec : nullptr;
+         const float* const combine_norm_w = cvec_project ? nullptr : next_norm_w;
++        warm_after_moe = {};
++        if (warm_hc_level() != 0 && !is_prefill && want_next_hc_q8 && combine_norm_w != nullptr &&
++            combine_norm_w == next_layer_norm_w(layer_idx, model_.num_layers, true)) {
++            warm_after_moe =
++                warm_hc(layer_idx + 1 < model_.num_layers
++                            ? weights_->layers[static_cast<std::size_t>(layer_idx) + 1].hc_attn
++                            : weights_->hc_head);
++        }
+         run_moe_and_combine(c, lw, x, x_q8_ready, hc_state, inj.data, combine_norm_w,
+                             combine_norm_w ? hc_norm : nn::Tensor<__nv_bfloat16>{},
+                             want_next_hc_q8 && !cvec_project, next_q8, is_prefill, cvec_dir);
+--- a/src/models/qwen4/kernels.cu
++++ b/src/models/qwen4/kernels.cu
+@@ -6,6 +6,7 @@
+ #include "kernels/common/convert.cuh"
+ #include "kernels/common/fp8x.cuh"
+ #include "kernels/common/quant_blocks.cuh"
++#include "kernels/common/warm.cuh"
+ 
+ #include <cuda_fp16.h>
+ 
+@@ -416,10 +417,10 @@
+     return (smem[0] + smem[1]) + (smem[2] + smem[3]) + (smem[4] + smem[5]) + (smem[6] + smem[7]);
+ }
+ 
+-template <bool HasShared, bool BlockIsF32, bool WithNorm, bool FromSlots = false,
+-          bool HasCvec = false>
+-__global__ void __launch_bounds__(k_threads)
+-hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restrict__ block_f32,
++template <bool HasShared, bool BlockIsF32, bool WithNorm, bool FromSlots,
++          bool HasCvec>
++__device__ __forceinline__ void
++hc_post_combine_vec8_body(Bf16x8* __restrict__ hc_state, const float4* __restrict__ block_f32,
+                             const Bf16x8* __restrict__ block_bf16,
+                             const Bf16x8* __restrict__ shared_out,
+                             const __nv_bfloat16* __restrict__ shared_gate_logit,
+@@ -427,9 +428,9 @@
+                             const float4* __restrict__ next_norm_w,
+                             Bf16x8* __restrict__ hc_norm_out, int hidden, int hc_count, float eps,
+                             int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds,
+-                            const float4* __restrict__ cvec_dir = nullptr,
+-                            const int32_t* __restrict__ slot_idx = nullptr, int top_k = 0,
+-                            int experts = 0) {
++                            const float4* __restrict__ cvec_dir,
++                            const int32_t* __restrict__ slot_idx, int top_k,
++                            int experts) {
+     const int tc = static_cast<int>(blockIdx.x);
+     const int t = tc / hc_count;
+     const int c = tc - t * hc_count;
+@@ -522,6 +523,51 @@
+ template <bool HasShared, bool BlockIsF32, bool WithNorm, bool FromSlots = false,
+           bool HasCvec = false>
+ __global__ void __launch_bounds__(k_threads)
++hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restrict__ block_f32,
++                            const Bf16x8* __restrict__ block_bf16,
++                            const Bf16x8* __restrict__ shared_out,
++                            const __nv_bfloat16* __restrict__ shared_gate_logit,
++                            const float* __restrict__ inject_w,
++                            const float4* __restrict__ next_norm_w,
++                            Bf16x8* __restrict__ hc_norm_out, int hidden, int hc_count, float eps,
++                            int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds,
++                            const float4* __restrict__ cvec_dir = nullptr,
++                            const int32_t* __restrict__ slot_idx = nullptr, int top_k = 0,
++                            int experts = 0) {
++    hc_post_combine_vec8_body<HasShared, BlockIsF32, WithNorm, FromSlots, HasCvec>(
++        hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w, next_norm_w, hc_norm_out,
++        hidden, hc_count, eps, q8_qs, q8_ds, cvec_dir, slot_idx, top_k, experts);
++}
++
++// The same combine in blocks 0..combine-1. The other blocks only request the weights of the next kernel,
++// which the combine itself leaves the memory idle for (HF_K_WARMHC).
++template <bool HasShared, bool BlockIsF32>
++__global__ void __launch_bounds__(k_threads)
++hc_post_combine_warm_kernel(Bf16x8* __restrict__ hc_state, const float4* __restrict__ block_f32,
++                            const Bf16x8* __restrict__ block_bf16,
++                            const Bf16x8* __restrict__ shared_out,
++                            const __nv_bfloat16* __restrict__ shared_gate_logit,
++                            const float* __restrict__ inject_w,
++                            const float4* __restrict__ next_norm_w,
++                            Bf16x8* __restrict__ hc_norm_out, int hidden, int hc_count, float eps,
++                            int32_t* __restrict__ q8_qs, float2* __restrict__ q8_ds, int combine,
++                            kernels::l2::WarmSpan first, kernels::l2::WarmSpan second) {
++    const int extra = static_cast<int>(blockIdx.x) - combine;
++    if (extra >= 0) {
++        const int worker = extra * k_threads + static_cast<int>(threadIdx.x);
++        const int workers = (static_cast<int>(gridDim.x) - combine) * k_threads;
++        if (first.data != nullptr) kernels::l2::warm_l2(first, worker, workers);
++        if (second.data != nullptr) kernels::l2::warm_l2(second, worker, workers);
++        return;
++    }
++    hc_post_combine_vec8_body<HasShared, BlockIsF32, true, false, false>(
++        hc_state, block_f32, block_bf16, shared_out, shared_gate_logit, inject_w, next_norm_w, hc_norm_out,
++        hidden, hc_count, eps, q8_qs, q8_ds, nullptr, nullptr, 0, 0);
++}
++
++template <bool HasShared, bool BlockIsF32, bool WithNorm, bool FromSlots = false,
++          bool HasCvec = false>
++__global__ void __launch_bounds__(k_threads)
+ hc_post_combine_scalar_kernel(__nv_bfloat16* __restrict__ hc_state,
+                               const float* __restrict__ block_f32,
+                               const __nv_bfloat16* __restrict__ block_bf16,
+@@ -1491,6 +1537,47 @@
+         hc_norm_out, tokens, hidden, hc_count, eps, stream, q8_qs, q8_ds, cvec_dir, with_norm);
+ }
+ 
++bool can_hc_post_combine_warm(int tokens, int hidden, int hc_count) noexcept {
++    return tokens > 0 && tokens <= 8 && hc_count > 0 && hidden > 0 && hidden <= 8 * k_threads &&
++           (hidden & 255) == 0;
++}
++
++bool hc_post_combine_warm(__nv_bfloat16* hc_state, const float* block_f32,
++                          const __nv_bfloat16* block_bf16, const __nv_bfloat16* shared_out,
++                          const __nv_bfloat16* shared_gate_logit, const float* inject_w,
++                          const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens,
++                          int hidden, int hc_count, float eps, cudaStream_t stream, int32_t* q8_qs,
++                          float* q8_ds, const kernels::l2::WarmSpan& first,
++                          const kernels::l2::WarmSpan& second) {
++    const bool shared = shared_out != nullptr;
++    const bool aligned = is_aligned_16(hc_state) && is_aligned_16(block_f32) &&
++                         is_aligned_16(block_bf16) && is_aligned_16(shared_out) &&
++                         is_aligned_16(next_norm_w) && is_aligned_16(hc_norm_out);
++    // Only the two forms of the decode graph: F32 block with shared expert, or BF16 block without.
++    if (!can_hc_post_combine_warm(tokens, hidden, hc_count) || !aligned || q8_qs == nullptr ||
++        q8_ds == nullptr || next_norm_w == nullptr || hc_norm_out == nullptr ||
++        shared != (block_f32 != nullptr) || shared == (block_bf16 != nullptr) ||
++        (shared && shared_gate_logit == nullptr)) {
++        return false;
++    }
++    const int combine = tokens * hc_count;
++    const auto launch = [&](auto shared_c) {
++        constexpr bool k_sh = decltype(shared_c)::value;
++        hc_post_combine_warm_kernel<k_sh, k_sh>
++            <<<static_cast<unsigned>(combine + kernels::l2::k_warm_blocks), k_threads, 0, stream>>>(
++                reinterpret_cast<Bf16x8*>(hc_state), reinterpret_cast<const float4*>(block_f32),
++                reinterpret_cast<const Bf16x8*>(block_bf16),
++                reinterpret_cast<const Bf16x8*>(shared_out), shared_gate_logit, inject_w,
++                reinterpret_cast<const float4*>(next_norm_w),
++                reinterpret_cast<Bf16x8*>(hc_norm_out), hidden, hc_count, eps, q8_qs,
++                reinterpret_cast<float2*>(q8_ds), combine, first, second);
++    };
++    if (shared) launch(std::true_type{});
++    else launch(std::false_type{});
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
++
+ bool hc_post_combine_moe_slots(__nv_bfloat16* hc_state, const float* moe_slots_f32,
+                                const int32_t* slot_idx, int top_k, int experts,
+                                const __nv_bfloat16* shared_out,
+--- a/src/models/qwen4/kernels.h
++++ b/src/models/qwen4/kernels.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "kernels/common/tree_spec.h"
++#include "kernels/common/warm.h"
+ #include "models/qwen4/arch.h"
+ #include "seppia/weights.h"
+ 
+@@ -42,6 +43,16 @@
+                      int32_t* q8_qs = nullptr, float* q8_ds = nullptr,
+                      const float* cvec_dir = nullptr);
+ 
++// hc_post_combine with the INT8 rows and next norm, plus requests for the next kernel's weights
++// (HF_K_WARMHC). Same bits. Returns false and does nothing when the shape does not fit.
++bool hc_post_combine_warm(__nv_bfloat16* hc_state, const float* block_f32,
++                          const __nv_bfloat16* block_bf16, const __nv_bfloat16* shared_out,
++                          const __nv_bfloat16* shared_gate_logit, const float* inject_w,
++                          const float* next_norm_w, __nv_bfloat16* hc_norm_out, int tokens,
++                          int hidden, int hc_count, float eps, cudaStream_t stream, int32_t* q8_qs,
++                          float* q8_ds, const kernels::l2::WarmSpan& first,
++                          const kernels::l2::WarmSpan& second);
++
+ bool hc_post_combine_moe_slots(__nv_bfloat16* hc_state, const float* moe_slots_f32,
+                                const int32_t* slot_idx, int top_k, int experts,
+                                const __nv_bfloat16* shared_out,
+--- /dev/null
++++ b/tests/l0/kernels_warmhc.cpp
+@@ -0,0 +1,129 @@
++// hc_post_combine_warm against hc_post_combine, bit for bit (HF_K_WARMHC), and cold-weight timings of the
++// combine followed by the HC pair. Needs one CUDA GPU.
++#include "warm_common.h"
++
++#include "models/qwen4/kernels.h"
++
++using namespace seppia;
++using namespace seppia::test::l0;
++namespace q4 = seppia::models::qwen4::kernels_q4;
++using bf16 = __nv_bfloat16;
++
++namespace {
++
++struct Inputs {
++    DeviceArray<uint16_t> state, block16, shared, gate, norm_out;
++    DeviceArray<float> block32, inject, norm_w;
++    explicit Inputs(LockGen& gen)
++        : state(to_bf16(gen.vec(8u * k_hc, 2.0f))), block16(to_bf16(gen.vec(8u * k_hidden, 1.0f))),
++          shared(to_bf16(gen.vec(8u * k_hidden, 1.0f))), gate(to_bf16(gen.vec(8, 2.0f))),
++          norm_out(8u * k_hc), block32(gen.vec(8u * k_hidden, 1.0f)),
++          inject(gen.vec(8u * 4, 0.01f)), norm_w(gen.vec(k_hc, 1.0f)) {}
++};
++
++bf16* bf(DeviceArray<uint16_t>& a) { return reinterpret_cast<bf16*>(a.get()); }
++
++// moe: F32 block plus shared expert. Otherwise the BF16 attention output alone.
++void combine(Inputs& in, int m, bool moe, bool warm, const kernels::l2::WarmSpan& a,
++             const kernels::l2::WarmSpan& b, Stream s) {
++    const auto q = dense::q8_1_scratch(0);
++    const float* b32 = moe ? in.block32.get() : nullptr;
++    const bf16* b16 = moe ? nullptr : bf(in.block16);
++    const bf16* sh = moe ? bf(in.shared) : nullptr;
++    const bf16* g = moe ? bf(in.gate) : nullptr;
++    if (warm) {
++        SEPPIA_TEST_CHECK(q4::hc_post_combine_warm(bf(in.state), b32, b16, sh, g, in.inject.get(),
++                                                   in.norm_w.get(), bf(in.norm_out), m, k_hidden, 4,
++                                                   1e-6f, s, q.qs, q.ds, a, b));
++    } else {
++        SEPPIA_TEST_CHECK(q4::hc_post_combine(bf(in.state), b32, b16, sh, g, in.inject.get(),
++                                              in.norm_w.get(), bf(in.norm_out), m, k_hidden, 4,
++                                              1e-6f, s, q.qs, q.ds));
++    }
++}
++
++}  // namespace
++
++int main() {
++    if (skip_without_gpu()) return seppia::test::k_skip_code;
++    return seppia::test::run("kernels_warmhc", [] {
++        GpuContext ctx;
++        const Stream s = ctx.stream.get();
++        LockGen gen(20261224);
++        dense::q8_1_prewarm_scratch(s);
++        ctx.sync();
++        const Tiles down = make_tiles<kernels::BlockQ8_0>(gen, 260, k_hc, 32,
++                                                          weights::DenseFormat::q8_0, 2e-4f, s);
++        const Tiles up = make_tiles<kernels::BlockQ6_K>(gen, k_hc, k_lo, 256,
++                                                        weights::DenseFormat::q6_k, 2e-5f, s);
++        const auto down_before = down.buf.download();
++        Inputs in(gen);
++        const auto state0 = in.state.download();
++        const auto q = dense::q8_1_scratch(0);
++        int bad = 0, runs = 0;
++        for (int m = 1; m <= 8; ++m) {
++            for (bool moe : {false, true}) {
++                for (int rep = 0; rep < 10; ++rep) {
++                    std::vector<uint16_t> st[2], nm[2];
++                    std::vector<uint32_t> qs[2], qd[2];
++                    for (int w : {0, 1}) {
++                        in.state.upload(state0);
++                        in.norm_out.zero(s);
++                        CUDA_CHECK(cudaMemsetAsync(q.qs, 0, 8u * k_hc, s));
++                        CUDA_CHECK(cudaMemsetAsync(q.ds, 0, 8u * (k_hc / 32) * 8, s));
++                        combine(in, m, moe, w == 1, span_of(down.w),
++                                rep % 2 ? span_of(up.w) : kernels::l2::WarmSpan{}, s);
++                        ctx.sync();
++                        st[w] = in.state.download();
++                        nm[w] = in.norm_out.download();
++                        qs[w] = peek<uint32_t>(q.qs, 8u * k_hc / 4);
++                        qd[w] = peek<uint32_t>(q.ds, 8u * (k_hc / 32) * 2);
++                    }
++                    ++runs;
++                    bad += st[0] == st[1] && nm[0] == nm[1] && qs[0] == qs[1] && qd[0] == qd[1] ? 0 : 1;
++                }
++            }
++        }
++        std::printf("warmhc: %d of %d comparisons differ\n", bad, runs);
++        SEPPIA_TEST_CHECK(down_before == down.buf.download());
++
++        const auto downs = clones(down, k_sets);
++        const auto ups = clones(up, k_sets);
++        const HcSpecs h = hc_specs();
++        DeviceArray<uint16_t> out(8u * k_hidden);
++        DeviceArray<float> tail(8u * 32);
++        for (int m : {4, 8}) {
++            // Arms: two launches, then the pair, each with one weight set and with all sets in turn.
++            const auto hc = [&](bool pair, const weights::Dense& d, const weights::Dense& u) {
++                if (pair) {
++                    SEPPIA_TEST_CHECK(dense::gemv_hc_pair(in.norm_out.get(), m, d, u, h.down, h.up,
++                                                          tail.get(), out.get(), ctx.facts,
++                                                          ctx.paths, s));
++                } else {
++                    dense::gemv_silu_q8(in.norm_out.get(), m, k_hc, d, h.down, true, nullptr,
++                                        tail.get(), ctx.facts, ctx.paths, s);
++                    dense::gemv_gated_mix(nullptr, in.norm_out.get(), m, k_lo, u, h.up, true,
++                                          out.get(), ctx.facts, ctx.paths, s);
++                }
++            };
++            const auto t = time_arms(s, 4, 2 * k_sets, [&](int arm, int i) {
++                const auto k = static_cast<std::size_t>(arm < 2 ? 0 : i % k_sets);
++                hc(arm % 2 == 1, downs[k].w, ups[k].w);
++            });
++            std::printf("warmhc m=%d HC only, us: weights in L2: two launches %.2f, pair %.2f. "
++                        "weights cold: two launches %.2f, pair %.2f\n",
++                        m, t[0], t[1], t[2], t[3]);
++            for (bool pair : {false, true}) {
++                const auto c = time_arms(s, 3, 2 * k_sets, [&](int arm, int i) {
++                    const auto k = static_cast<std::size_t>(i % k_sets);
++                    combine(in, m, i % 2 == 1, arm > 0, span_of(downs[k].w),
++                            arm == 2 ? span_of(ups[k].w) : kernels::l2::WarmSpan{}, s);
++                    hc(pair, downs[k].w, ups[k].w);
++                });
++                std::printf("warmhc m=%d combine + HC (%s), cold, us: off %.2f, HF_K_WARMHC=1 %.2f, "
++                            "=2 %.2f\n", m, pair ? "pair" : "two launches", c[0], c[1], c[2]);
++            }
++        }
++        SEPPIA_TEST_CHECK(bad == 0);
++    });
++}
+--- /dev/null
++++ b/tests/l0/warm_common.h
+@@ -0,0 +1,140 @@
++#pragma once
++// Shared by the L2 request tests (HF_K_WARM*).
++#include "l0_common.h"
++
++#include "kernels/common/quant_blocks.cuh"
++#include "kernels/common/warm.h"
++#include "kernels/dense/dense.h"
++
++#include <cstdio>
++#include <vector>
++
++namespace seppia::test::l0 {
++
++namespace dense = seppia::kernels::dense;
++
++constexpr int k_hidden = 2048;
++constexpr int k_hc = 4 * k_hidden;
++constexpr int k_lo = 256;
++// Weight sets used in turn by the timings. Together they are far larger than the 6 MB L2, as in the
++// engine. One set of HC weights is 4 MB and would stay in L2.
++constexpr int k_sets = 24;
++
++struct Tiles {
++    DeviceArray<uint8_t> buf;
++    weights::Dense w{};
++};
++
++template <class T>
++void set_scale(T& b, float v) {
++    b.d = f32_to_f16(v);
++    if constexpr (requires { b.dmin; }) b.dmin = f32_to_f16(0.5f * v);
++}
++
++// Random codes with small finite scales, repacked by the engine's own routine.
++template <class Block>
++Tiles make_tiles(LockGen& gen, int rows, int cols, int block_cols, weights::DenseFormat fmt,
++                 float scale, Stream s) {
++    const std::size_t n = static_cast<std::size_t>(rows) * (cols / block_cols);
++    std::vector<uint8_t> raw = gen.bytes(n * sizeof(Block));
++    auto* b = reinterpret_cast<Block*>(raw.data());
++    for (std::size_t i = 0; i < n; ++i) set_scale(b[i], gen.unit() * scale);
++    DeviceArray<uint8_t> src(raw);
++    Tiles t;
++    t.buf = DeviceArray<uint8_t>(dense::s8tc_matrix_bytes(fmt, rows, cols));
++    dense::repack_to_s8tc(src.get(), fmt, rows, cols, t.buf.get(), s);
++    cuda::sync_download(s);
++    t.w.data = t.buf.get();
++    t.w.rows = rows;
++    t.w.cols = cols;
++    t.w.format = fmt;
++    t.w.layout = weights::DenseLayout::s8tc_16x32;
++    return t;
++}
++
++// The same values at another address.
++inline Tiles clone(const Tiles& t) {
++    Tiles c;
++    c.buf = DeviceArray<uint8_t>(t.buf.count());
++    CUDA_CHECK(cudaMemcpy(c.buf.get(), t.buf.get(), t.buf.bytes(), cudaMemcpyDeviceToDevice));
++    c.w = t.w;
++    c.w.data = c.buf.get();
++    return c;
++}
++
++inline std::vector<Tiles> clones(const Tiles& t, int n) {
++    std::vector<Tiles> v;
++    for (int i = 0; i < n; ++i) v.push_back(clone(t));
++    return v;
++}
++
++// Same spans as warm_matrix and warm_strip_heads in forward.cpp.
++inline kernels::l2::WarmSpan span_of(const weights::Dense& w, int tiles = 0) {
++    const int rows = (w.rows + 15) / 16;
++    const std::size_t row = dense::s8tc_matrix_bytes(w.format, w.rows, w.cols) /
++                            static_cast<std::size_t>(rows);
++    const std::size_t head = tiles > 0 ? row / static_cast<std::size_t>(w.cols / 32) * tiles : row;
++    return {w.data, row, rows, static_cast<int>(head)};
++}
++
++template <class T>
++std::vector<T> peek(const void* p, std::size_t n) {
++    std::vector<T> v(n);
++    CUDA_CHECK(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
++    return v;
++}
++
++// Mean microseconds per step of a replayed graph with `steps` steps.
++template <class Fn>
++double time_graph(Stream s, int steps, Fn&& step) {
++    cudaGraph_t g = nullptr;
++    cudaGraphExec_t ex = nullptr;
++    CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
++    for (int i = 0; i < steps; ++i) step(i);
++    CUDA_CHECK(cudaStreamEndCapture(s, &g));
++    CUDA_CHECK(cudaGraphInstantiate(&ex, g, 0));
++    cudaEvent_t a, b;
++    CUDA_CHECK(cudaEventCreate(&a));
++    CUDA_CHECK(cudaEventCreate(&b));
++    for (int i = 0; i < 20; ++i) CUDA_CHECK(cudaGraphLaunch(ex, s));
++    CUDA_CHECK(cudaEventRecord(a, s));
++    for (int i = 0; i < 50; ++i) CUDA_CHECK(cudaGraphLaunch(ex, s));
++    CUDA_CHECK(cudaEventRecord(b, s));
++    CUDA_CHECK(cudaStreamSynchronize(s));
++    float ms = 0.0f;
++    CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
++    CUDA_CHECK(cudaEventDestroy(a));
++    CUDA_CHECK(cudaEventDestroy(b));
++    CUDA_CHECK(cudaGraphExecDestroy(ex));
++    CUDA_CHECK(cudaGraphDestroy(g));
++    return ms * 1000.0 / (50.0 * steps);
++}
++
++// Arms in the order 0..n-1, n-1..0, averaged.
++template <class Fn>
++std::vector<double> time_arms(Stream s, int arms, int steps, Fn&& step) {
++    std::vector<double> us(static_cast<std::size_t>(arms), 0.0);
++    for (int pass = 0; pass < 2 * arms; ++pass) {
++        const int arm = pass < arms ? pass : 2 * arms - 1 - pass;
++        us[static_cast<std::size_t>(arm)] +=
++            0.5 * time_graph(s, steps, [&](int i) { step(arm, i); });
++    }
++    return us;
++}
++
++struct HcSpecs {
++    dense::SiluQ8Spec down{};
++    dense::GatedMixSpec up{};
++};
++inline HcSpecs hc_specs() {
++    HcSpecs h;
++    h.down.silu_rows = k_lo;
++    h.down.tail_rows = 4;
++    h.down.pre_scale = 0.25f;
++    h.up.groups = 4;
++    h.up.group_dim = k_hidden;
++    h.up.emit_q8 = true;
++    return h;
++}
++
++}  // namespace seppia::test::l0

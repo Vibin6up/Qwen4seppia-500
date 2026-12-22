@@ -1,0 +1,286 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -627,6 +627,7 @@
+     seppia_add_test(l0 kernels_uppack tests/l0/kernels_uppack.cpp seppia_kernels_dense seppia_kernels_moe seppia_gpu_cuda)
+     seppia_add_test(l0 kernels_warmhc tests/l0/kernels_warmhc.cpp seppia_model_qwen4 seppia_kernels_dense seppia_gpu_cuda)
+     seppia_add_test(l0 kernels_warmnext tests/l0/kernels_warmnext.cpp seppia_kernels_dense seppia_gpu_cuda)
++    seppia_add_test(l0 kernels_warmrec tests/l0/kernels_warmrec.cpp seppia_kernels_gdn seppia_kernels_dense seppia_gpu_cuda)
+     seppia_add_test(l0 kernels_moe_experts tests/l0/kernels_moe_experts.cpp seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)
+     seppia_add_test(l0 kernels_moe_lora tests/l0/kernels_moe_lora.cpp seppia_nn seppia_kernels_moe seppia_gpu_cuda)
+     seppia_add_test(l0 kernels_moe_cache tests/l0/kernels_moe_cache.cpp seppia_kernels_moe seppia_gpu_cuda)
+--- a/src/kernels/gdn/conv1d.cu
++++ b/src/kernels/gdn/conv1d.cu
+@@ -1,4 +1,5 @@
+ #include "kernels/gdn/gdn_device.cuh"
++#include "kernels/common/warm.cuh"
+ 
+ #include "core/cuda_check.h"
+ #include "core/math.h"
+@@ -249,8 +250,8 @@
+     return idx == -3 ? s0 : (idx == -2 ? s1 : s2);
+ }
+ 
+-__global__ void __launch_bounds__(k_decode_threads)
+-conv_tree_eight(const __nv_bfloat16* __restrict__ x, int x_row_stride,
++__device__ __forceinline__ void
++conv_tree_eight_body(const __nv_bfloat16* __restrict__ x, int x_row_stride,
+                                const float* __restrict__ weight, const float* __restrict__ state_in,
+                                __nv_bfloat16* __restrict__ out,
+                                __nv_bfloat16* __restrict__ conv_in_stash, int tokens, int channels,
+@@ -290,7 +291,16 @@
+ }
+ 
+ __global__ void __launch_bounds__(k_decode_threads)
+-conv1d_deferred_tree_k4_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
++conv_tree_eight(const __nv_bfloat16* __restrict__ x, int x_row_stride,
++                               const float* __restrict__ weight, const float* __restrict__ state_in,
++                               __nv_bfloat16* __restrict__ out,
++                               __nv_bfloat16* __restrict__ conv_in_stash, int tokens, int channels,
++                               const TreeSpec* __restrict__ tree_spec) {
++    conv_tree_eight_body(x, x_row_stride, weight, state_in, out, conv_in_stash, tokens, channels, tree_spec);
++}
++
++__device__ __forceinline__ void
++conv1d_deferred_tree_k4_body(const __nv_bfloat16* __restrict__ x, int x_row_stride,
+                                const float* __restrict__ weight, const float* __restrict__ state_in,
+                                __nv_bfloat16* __restrict__ out,
+                                __nv_bfloat16* __restrict__ conv_in_stash, int tokens, int channels,
+@@ -329,6 +339,41 @@
+     }
+ }
+ 
++__global__ void __launch_bounds__(k_decode_threads)
++conv1d_deferred_tree_k4_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
++                               const float* __restrict__ weight, const float* __restrict__ state_in,
++                               __nv_bfloat16* __restrict__ out,
++                               __nv_bfloat16* __restrict__ conv_in_stash, int tokens, int channels,
++                               const TreeSpec* __restrict__ tree_spec) {
++    conv1d_deferred_tree_k4_body(x, x_row_stride, weight, state_in, out, conv_in_stash, tokens, channels, tree_spec);
++}
++
++// The tree convolution in blocks 0..conv_blocks-1. The other blocks only request the recurrent state,
++// which the next kernel reads first (HF_K_WARMREC).
++template <bool Eight>
++__global__ void __launch_bounds__(k_decode_threads)
++conv1d_deferred_tree_warm_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
++                                 const float* __restrict__ weight,
++                                 const float* __restrict__ state_in,
++                                 __nv_bfloat16* __restrict__ out,
++                                 __nv_bfloat16* __restrict__ conv_in_stash, int tokens,
++                                 int channels, const TreeSpec* __restrict__ tree_spec,
++                                 int conv_blocks, l2::WarmSpan warm) {
++    const int extra = static_cast<int>(blockIdx.x) - conv_blocks;
++    if (extra >= 0) {
++        l2::warm_l2(warm, extra * k_decode_threads + static_cast<int>(threadIdx.x),
++                    (static_cast<int>(gridDim.x) - conv_blocks) * k_decode_threads);
++        return;
++    }
++    if constexpr (Eight) {
++        conv_tree_eight_body(x, x_row_stride, weight, state_in, out, conv_in_stash, tokens, channels,
++                             tree_spec);
++    } else {
++        conv1d_deferred_tree_k4_body(x, x_row_stride, weight, state_in, out, conv_in_stash, tokens,
++                                     channels, tree_spec);
++    }
++}
++
+ template <int k_conv>
+ __global__ void __launch_bounds__(k_decode_threads)
+ conv1d_deferred_decode_kernel(const __nv_bfloat16* __restrict__ x, int x_row_stride,
+@@ -461,11 +506,22 @@
+ void launch_conv1d_deferred_k(const __nv_bfloat16* x, int x_row_stride, const float* weight,
+                               const float* state_in, __nv_bfloat16* out,
+                               __nv_bfloat16* conv_in_stash, int tokens, int channels,
+-                              const TreeSpec* tree_spec, cudaStream_t stream) {
++                              const TreeSpec* tree_spec, cudaStream_t stream,
++                              const l2::WarmSpan& warm) {
+     if (tree_spec != nullptr) {
+         SEPPIA_CHECK(k_conv == 4 && tokens <= k_max_tree_nodes,
+                      "gdn::conv1d_silu_deferred: tree mode requires conv_k=4 and tokens<=8");
+         const int grid_c = math::ceil_div(channels, k_decode_threads);
++        if (warm.data != nullptr) {
++            const bool eight = tokens == 8 && state_in && conv_in_stash && out;
++            const auto fn = eight ? conv1d_deferred_tree_warm_kernel<true>
++                                  : conv1d_deferred_tree_warm_kernel<false>;
++            fn<<<grid_c + l2::k_warm_blocks, k_decode_threads, 0, stream>>>(
++                x, x_row_stride, weight, state_in, out, conv_in_stash, tokens, channels, tree_spec,
++                grid_c, warm);
++            CUDA_CHECK(cudaGetLastError());
++            return;
++        }
+         if (tokens==8 && state_in && conv_in_stash && out) {
+             conv_tree_eight<<<grid_c,k_decode_threads,0,stream>>>(
+                 x, x_row_stride, weight, state_in, out, conv_in_stash, tokens, channels, tree_spec);
+@@ -549,7 +605,7 @@
+ void conv1d_silu_deferred(const __nv_bfloat16* x, int x_row_stride, const float* weight,
+                           const float* state_in, __nv_bfloat16* out, __nv_bfloat16* conv_in_stash,
+                           int tokens, int channels, int conv_k, const TreeSpec* tree_spec,
+-                          cudaStream_t stream) {
++                          cudaStream_t stream, const l2::WarmSpan& warm) {
+     SEPPIA_CHECK(tokens >= 0 && channels > 0 && x_row_stride >= channels,
+                  "gdn::conv1d_silu_deferred: invalid tokens, channels, or stride");
+     SEPPIA_CHECK(conv_k >= 2 && conv_k <= 4, "gdn::conv1d_silu_deferred: conv_k must be in [2, 4]");
+@@ -558,15 +614,15 @@
+     switch (conv_k) {
+         case 2:
+             launch_conv1d_deferred_k<2>(x, x_row_stride, weight, state_in, out, conv_in_stash,
+-                                        tokens, channels, tree_spec, stream);
++                                        tokens, channels, tree_spec, stream, warm);
+             break;
+         case 3:
+             launch_conv1d_deferred_k<3>(x, x_row_stride, weight, state_in, out, conv_in_stash,
+-                                        tokens, channels, tree_spec, stream);
++                                        tokens, channels, tree_spec, stream, warm);
+             break;
+         case 4:
+             launch_conv1d_deferred_k<4>(x, x_row_stride, weight, state_in, out, conv_in_stash,
+-                                        tokens, channels, tree_spec, stream);
++                                        tokens, channels, tree_spec, stream, warm);
+             break;
+     }
+ }
+--- a/src/kernels/gdn/gdn.h
++++ b/src/kernels/gdn/gdn.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "kernels/common/tree_spec.h"
++#include "kernels/common/warm.h"
+ 
+ #include <cuda_bf16.h>
+ #include <cuda_fp16.h>
+@@ -57,7 +58,8 @@
+ void conv1d_silu_deferred(const __nv_bfloat16* x, int x_row_stride, const float* weight,
+                           const float* state_in, __nv_bfloat16* out, __nv_bfloat16* conv_in_stash,
+                           int tokens, int channels, int conv_k, const TreeSpec* tree_spec,
+-                          cudaStream_t stream);
++                          cudaStream_t stream,
++                          const l2::WarmSpan& warm = {});
+ 
+ void compute_gates(const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log,
+                    const float* dt_bias, int tokens, int v_heads, float* g_out, float* beta_out,
+--- a/src/models/qwen4/forward.cpp
++++ b/src/models/qwen4/forward.cpp
+@@ -106,6 +106,12 @@
+     return s;
+ }
+ 
++// HF_K_WARMREC: the tree convolution requests the recurrent state that the next kernel reads.
++bool warm_rec_on() noexcept {
++    static const bool on = kernel_switch("HF_K_WARMREC");
++    return on;
++}
++
+ // What follows the HC mix about to be emitted. Set by run_layer, used once.
+ thread_local kernels::l2::WarmSpan warm_after_mix;
+ 
+@@ -999,10 +1005,16 @@
+ 
+     if (!c.is_measuring()) {
+         if (use_deferred) {
++            kernels::l2::WarmSpan warm_state{};
++            if (warm_rec_on() && deferred->tree_spec != nullptr && rec_s != nullptr) {
++                const std::size_t head = static_cast<std::size_t>(shape.head_dim) *
++                                         static_cast<std::size_t>(shape.head_dim) * sizeof(float);
++                warm_state = {rec_s, head, shape.v_heads, static_cast<int>(head)};
++            }
+             kernels::gdn::conv1d_silu_deferred(
+                 qkv_in, qkv_stride, lw.gdn.conv_w, conv_s, qkv_conv.data,
+                 deferred->gdn_conv_in[gdn_idx], tokens, qkv_dim, shape.conv_k, deferred->tree_spec,
+-                c.stream);
++                c.stream, warm_state);
+         } else {
+             kernels::gdn::conv1d_silu_strided(qkv_in, qkv_stride, lw.gdn.conv_w, conv_s, conv_s,
+                                               qkv_conv.data, tokens, qkv_dim, shape.conv_k,
+--- /dev/null
++++ b/tests/l0/kernels_warmrec.cpp
+@@ -0,0 +1,89 @@
++// The tree convolution with requests for the recurrent state against the plain one, bit for bit
++// (HF_K_WARMREC), and cold-state timings with the recurrent step. Needs one CUDA GPU.
++#include "warm_common.h"
++
++#include "kernels/gdn/gdn.h"
++
++using namespace seppia;
++using namespace seppia::test::l0;
++namespace gdn = seppia::kernels::gdn;
++using bf16 = __nv_bfloat16;
++
++int main() {
++    if (skip_without_gpu()) return seppia::test::k_skip_code;
++    return seppia::test::run("kernels_warmrec", [] {
++        GpuContext ctx;
++        const Stream s = ctx.stream.get();
++        LockGen gen(20261226);
++        dense::q8_1_prewarm_scratch(s);
++        ctx.sync();
++        const gdn::Shape shape{};    // 16 key heads, 32 value heads of 128, as in Qwen4-35B-A3B
++        const int ch = shape.qkv_dim();
++        const int stride = ch + shape.value_dim();
++        const auto n = static_cast<std::size_t>(ch);
++        const auto bf = [](DeviceArray<uint16_t>& a) { return reinterpret_cast<bf16*>(a.get()); };
++        DeviceArray<uint16_t> x(to_bf16(gen.vec(8u * static_cast<std::size_t>(stride), 1.0f)));
++        DeviceArray<float> w(gen.vec(4 * n, 0.5f)), conv_state(gen.vec(3 * n, 1.0f));
++        const std::vector<float> rec0 = gen.vec(shape.recurrent_state_elems(), 0.1f);
++        DeviceArray<float> rec(rec0);
++        DeviceArray<uint16_t> out(8 * n), stash(8 * n);
++        const auto span = [&](const float* p) {
++            const std::size_t head = 128u * 128u * sizeof(float);
++            return kernels::l2::WarmSpan{p, head, shape.v_heads, static_cast<int>(head)};
++        };
++        int bad = 0, runs = 0;
++        for (int m = 1; m <= 8; ++m) {
++            for (bool branch : {false, true}) {
++                kernels::TreeSpec tree = kernels::make_linear_tree_spec(m);
++                if (branch) {    // siblings share their ancestors
++                    for (int t = 2; t < m; t += 2) {
++                        for (int j = 0; j < 3; ++j) tree.gdn_anc[t][j] = tree.gdn_anc[t - 1][j];
++                    }
++                }
++                DeviceArray<kernels::TreeSpec> spec(std::vector<kernels::TreeSpec>{tree});
++                for (int rep = 0; rep < 10; ++rep) {
++                    std::vector<uint16_t> o[2], st[2];
++                    for (int warm : {0, 1}) {
++                        out.zero(s);
++                        stash.zero(s);
++                        gdn::conv1d_silu_deferred(bf(x), stride, w.get(), conv_state.get(), bf(out),
++                                                  bf(stash), m, ch, 4, spec.get(), s,
++                                                  warm ? span(rec.get()) : kernels::l2::WarmSpan{});
++                        ctx.sync();
++                        o[warm] = out.download();
++                        st[warm] = stash.download();
++                    }
++                    ++runs;
++                    bad += o[0] == o[1] && st[0] == st[1] ? 0 : 1;
++                }
++            }
++        }
++        std::printf("warmrec: %d of %d comparisons differ\n", bad, runs);
++        SEPPIA_TEST_CHECK(rec.download() == rec0);
++
++        std::vector<DeviceArray<float>> recs;
++        for (int i = 0; i < k_sets; ++i) recs.emplace_back(rec0);
++        DeviceArray<uint16_t> ba(to_bf16(gen.vec(8u * 64, 1.0f)));
++        DeviceArray<float> a_log(gen.vec(32, 0.5f)), dt(gen.vec(32, 0.5f)), norm(gen.vec(128, 1.0f));
++        DeviceArray<uint16_t> core(8u * static_cast<std::size_t>(shape.value_dim()));
++        DeviceArray<int32_t> counters(64);
++        const auto q8 = dense::q8_1_scratch(0);
++        for (int m : {4, 8}) {
++            DeviceArray<kernels::TreeSpec> spec(
++                std::vector<kernels::TreeSpec>{kernels::make_linear_tree_spec(m)});
++            const auto t = time_arms(s, 2, 2 * k_sets, [&](int arm, int i) {
++                const float* state = recs[static_cast<std::size_t>(i % k_sets)].get();
++                gdn::conv1d_silu_deferred(bf(x), stride, w.get(), conv_state.get(), bf(out),
++                                          bf(stash), m, ch, 4, spec.get(), s,
++                                          arm == 1 ? span(state) : kernels::l2::WarmSpan{});
++                gdn::recurrent_step_deferred_norm_gated_q8(
++                    shape, bf(out), bf(out) + shape.key_dim(), bf(out) + 2 * shape.key_dim(), ch, ch,
++                    ch, bf(ba) + 32, bf(ba), a_log.get(), dt.get(), false, state, bf(x) + ch, stride,
++                    norm.get(), bf(core), q8.qs, q8.ds, counters.get(), m, spec.get(), s, 64);
++            });
++            std::printf("warmrec m=%d convolution + recurrent step, cold, us: off %.2f, on %.2f\n", m,
++                        t[0], t[1]);
++        }
++        SEPPIA_TEST_CHECK(bad == 0);
++    });
++}
