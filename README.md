@@ -2,6 +2,8 @@
 
 **+45.9% chat throughput · 3.65× Python throughput** versus Qwen4-35B-A3B without a drafter. Already running stock hybrid DFlash2? The public tuned build delivered **another 13.7% in conversation** on the same 24 GiB card.
 
+**Context window · 262,144 tokens (256K)** with `--ctx 262144` and FP8 KV cache on all three builds. The chat speeds below use 69–88 input tokens per prompt. The separate [long-edit benchmark](BENCHMARKS.md#prefix43--faster-first-content-after-late-edits) reached 28,205 input tokens.
+
 [Run it locally](REPRODUCE.md) · [Inspect the CUDA changes](PATCHES.md) · [All measurements](BENCHMARKS.md) · [Instructions for your agent](AGENTS.md)
 
 | Public build on one RTX 3090 at 250 W | Chat tok/s | Python tok/s | First content in chat¹ | Peak VRAM |
@@ -39,7 +41,7 @@ python3 tools/verify_results.py     # offline, no GPU or model required
 SM=86 JOBS=4 bash tools/build.sh daily
 python3 tools/assets.py fetch       # large, checksum-verified downloads
 nvidia-smi -L
-python3 tools/serve.py daily --gpu GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+python3 tools/serve.py daily --gpu GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx --ctx 262144
 ```
 
 Replace the placeholder with a full **idle GPU UUID**. The server listens on `http://127.0.0.1:18500/v1`. In a second terminal, from the repo root, run `python3 tools/bench.py full runs/first.jsonl`. Use the [reproduction guide](REPRODUCE.md) for a fair test.

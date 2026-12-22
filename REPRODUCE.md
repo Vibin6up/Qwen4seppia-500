@@ -43,11 +43,11 @@ Choose an idle GPU by its full UUID. Check with whoever owns the machine for res
 
 ```bash
 export GPU=GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx  # replace with full UUID
-python3 tools/serve.py daily --gpu "$GPU" --dry-run
-python3 tools/serve.py daily --gpu "$GPU"
+python3 tools/serve.py daily --gpu "$GPU" --ctx 262144 --dry-run
+python3 tools/serve.py daily --gpu "$GPU" --ctx 262144
 ```
 
-The launcher checks the assets on every start. It binds to loopback on port 18500. Wait for the model list, then run this in another terminal from the checkout.
+The default context window is 262,144 tokens (256K). The commands above set it explicitly to match PUBLIC55. The launcher checks the assets on every start. It binds to loopback on port 18500. Wait for the model list, then run this in another terminal from the checkout.
 
 ```bash
 curl -fsS http://127.0.0.1:18500/v1/models
