@@ -247,6 +247,12 @@ Experimental, in no profile; apply on top of the `lab` series. `HF_P_DOWN=tree|p
 | fable | 01 02 03 04 10 11 12 13 14 15 22 |
 | lab | the fable series, then 21 24 25 26 27 28 29 |
 
+### Running the fable profile (`tools/serve.py`)
+
+`python3 tools/serve.py fable --gpu GPU-…` starts the candidate with the published flags and one extra environment switch, `HF_K_HCPAIR=1` (patch 22). In this form its answers were identical to the published `daily` build on the 60-chat set (12 of 12 arms) and on the held-out 180-chat set, and it was 0.5–0.7% faster in three mirrored pairs on each of two RTX 3090 cards (CAND-03, CAND-04).
+
+`--wide` (fable only) leaves out `--draft-tokens 7`, so a suffix match of 15 to 127 tokens is verified in one round. Measured: 1.9 times the speed on copied and lightly edited text, 1.77 times inside tool-call arguments that copy text, 0.88 times when every fourth line of a tool argument changes, no change on chat (WD-07, WD-11, WD-12). All temperature 0 copy, edit and tool-call tests equal the no-drafter reference. It is off by default because replies can differ from the default profile for the same request: 5 of 180 held-out sampled replies, and 3 of about 75 temperature 0 requests of the graded screens, where one more check failed (19 against 18; CAND-04, CAND-05). `serve.py` refuses `--wide` for every other profile: without patches 10 and 15 the same flag change gives wrong text beyond 2,048 tokens of context (WIDE-04).
+
 ### Patch number ranges
 
 | Range | Meaning |

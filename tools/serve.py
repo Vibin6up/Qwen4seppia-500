@@ -9,14 +9,21 @@ from assets import FILES, ROOT, SHARDS, verify
 
 
 CHECKPOINT = ("daily", "fable")  # profiles that keep the extra PREFIX43 checkpoint
+PAIRED = ("fable",)  # builds with the paired kernel (patch 22): same output, about 0.6% faster
+WIDE = ("fable",)  # builds with the wide-verification repairs (patches 10 and 15)
 
 
-def command(profile, port, ctx, vision=True, draft=True, build=None):
-    """Flags and environment for one server. build names the folder under runs/, default the profile."""
+def command(profile, port, ctx, vision=True, draft=True, build=None, wide=False):
+    """Flags and environment for one server. build names the folder under runs/, default the profile.
+
+    wide lets a suffix match of 15 to 127 tokens be verified in one round. Only the fable build may use
+    it: without patches 10 and 15 it gives wrong text beyond 2,048 tokens of context."""
     if not 1024 <= port <= 65535 or not 4096 <= ctx <= 262144:
         raise ValueError("Use port 1024–65535 and context 4096–262144")
     if not draft and profile != "stock":
         raise ValueError("Use stock for the no-drafter control")
+    if wide and profile not in WIDE:
+        raise ValueError("Wide verification needs the fable build")
     exe = ROOT.parent / "runs" / (build or profile) / "build" / "seppia"
     flags = [str(exe), "serve", str(ROOT / SHARDS[0]), "--ctx", str(ctx),
              "--quant", "kv=fp8,dense=int8,draft=int8,vision=int8", "--prefill-chunk", "2048"]
@@ -30,7 +37,8 @@ def command(profile, port, ctx, vision=True, draft=True, build=None):
     else:
         flags += ["--vision", "off"]
     flags += ["--kv-disk", "off", "--no-qcache", "--model-id", "qwen4-35b-a3b"]
-    if draft:
+    if draft and not wide:
+        # An explicit value also caps suffix drafts at that length, which keeps wide verification off.
         flags += ["--draft-tokens", "7"]
     env = {"S500_EXTRA_CHECKPOINT": "1" if profile in CHECKPOINT else "0"}
     if profile != "stock":
@@ -39,6 +47,8 @@ def command(profile, port, ctx, vision=True, draft=True, build=None):
                    ROWS23=str(ROOT / "rows.f16"))
         if profile == "replay":
             env["ORDER23"] = "2" * 193
+    if profile in PAIRED:
+        env["HF_K_HCPAIR"] = "1"
     return flags + ["--host", "127.0.0.1", "--port", str(port)], env
 
 
@@ -51,12 +61,17 @@ def main():
     parser.add_argument("--ctx", default=262144, type=int)
     parser.add_argument("--text-only", action="store_true")
     parser.add_argument("--no-drafter", action="store_true", help="Stock only")
+    parser.add_argument("--wide", action="store_true",
+                        help="Fable only: verify long suffix matches in one round. About 1.9x on copied or "
+                             "lightly edited text; replies can differ from the default for the same request")
     parser.add_argument("--dry-run", action="store_true", help="Show flags without accessing GPU or files")
     args = parser.parse_args()
     if not re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", args.gpu):
         parser.error("Expected one full GPU UUID")
+    if args.wide and args.profile not in WIDE:
+        parser.error("--wide needs the fable profile")
     flags, extra = command(args.profile, args.port, args.ctx, not args.text_only, not args.no_drafter,
-                           args.build)
+                           args.build, args.wide)
     if args.dry_run:
         print(flags, extra)
         return

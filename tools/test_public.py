@@ -35,9 +35,19 @@ class PublicBuild(unittest.TestCase):
             serve.command("daily", 18500, 32768, draft=False)
         with self.assertRaises(ValueError):
             serve.command("stock", 18500, 0)
-        # fable differs from daily only in the binary. Same flags, same environment.
+        # fable differs from daily in the binary and in one switch: the paired kernel. Same flags.
         daily, fable = serve.command("daily", 18500, 262144), serve.command("fable", 18500, 262144)
-        self.assertEqual((daily[0][1:], daily[1]), (fable[0][1:], fable[1]))
+        self.assertEqual(daily[0][1:], fable[0][1:])
+        self.assertEqual(dict(daily[1], HF_K_HCPAIR="1"), fable[1])
+        self.assertNotIn("HF_K_HCPAIR", daily[1])
+        # wide verification is opt-in, and only for the build that has its repairs.
+        wide = serve.command("fable", 18500, 262144, wide=True)
+        self.assertNotIn("--draft-tokens", wide[0])
+        self.assertEqual([x for x in fable[0] if x not in ("--draft-tokens", "7")], wide[0])
+        self.assertEqual(wide[1], fable[1])
+        for profile in ("stock", "tune28", "daily", "replay"):
+            with self.assertRaises(ValueError):
+                serve.command(profile, 18500, 262144, wide=True)
         self.assertEqual(Path(fable[0][0]).parts[-3:], ("fable", "build", "seppia"))
         named = serve.command("daily", 18500, 262144, build="daily-r")[0][0]
         self.assertEqual(Path(named).parts[-3:], ("daily-r", "build", "seppia"))
