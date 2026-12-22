@@ -48,6 +48,16 @@ class PublicBuild(unittest.TestCase):
         for profile in ("stock", "tune28", "daily", "replay"):
             with self.assertRaises(ValueError):
                 serve.command(profile, 18500, 262144, wide=True)
+        # The profile name does not prove the binary has the repairs: the source beside the build must.
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / "runs" / "some" / "build" / "seppia"
+            self.assertFalse(serve.wide_ready(exe))
+            spec = exe.parent.parent / "source" / "src" / "models" / "qwen4" / "spec.cpp"
+            spec.parent.mkdir(parents=True)
+            spec.write_text("// an older tree\n")
+            self.assertFalse(serve.wide_ready(exe))
+            spec.write_text("// " + serve.WIDE_MARK + "\n")
+            self.assertTrue(serve.wide_ready(exe))
         self.assertEqual(Path(fable[0][0]).parts[-3:], ("fable", "build", "seppia"))
         named = serve.command("daily", 18500, 262144, build="daily-r")[0][0]
         self.assertEqual(Path(named).parts[-3:], ("daily-r", "build", "seppia"))

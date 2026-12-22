@@ -12,6 +12,7 @@ import ladder
 
 class Fake(BaseHTTPRequestHandler):
     busy = 0          # answer this many requests with 503 first
+    cut = 0           # close this many streams after the first chunk, without the final event
     seen = []
     lock = threading.Lock()
 
@@ -34,11 +35,17 @@ class Fake(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        with Fake.lock:
+            cut = Fake.cut > 0
+            Fake.cut -= cut
         for text in ("one ", "two ", "three"):
             event = dict(choices=[dict(delta=dict(content=text))])
             self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
             self.wfile.flush()
             threading.Event().wait(0.002)
+            if cut:
+                self.wfile.write(b"data: {not json\n\n")
+                return
         last = dict(choices=[dict(delta={}, finish_reason="stop")],
                     usage=dict(prompt_tokens=11, completion_tokens=4, prompt_tokens_details=dict(cached_tokens=3)))
         self.wfile.write(b"data: " + json.dumps(last).encode() + b"\n\ndata: [DONE]\n\n")
@@ -57,7 +64,7 @@ class Ladder(unittest.TestCase):
         cls.server.server_close()
 
     def setUp(self):
-        Fake.busy, Fake.seen = 0, []
+        Fake.busy, Fake.cut, Fake.seen = 0, 0, []
 
     def test_same_requests_at_every_level(self):
         chats = ladder.tasks()
@@ -113,6 +120,21 @@ class Ladder(unittest.TestCase):
         rows = ladder.drive(self.port, 1, 1, io.StringIO(), retries=0)
         result = ladder.summary(rows, 1)
         self.assertEqual((result["errors"], result["replies"]), (5, 55))
+
+    def test_broken_stream_is_an_error_row(self):
+        Fake.cut = 3
+        rows = ladder.drive(self.port, 2, 1, io.StringIO())
+        result = ladder.summary(rows, 2)
+        self.assertEqual(len(rows), 60)
+        self.assertEqual((result["errors"], result["replies"]), (3, 57))
+
+    def test_first_request_refused_keeps_the_common_start(self):
+        Fake.busy = 1
+        import time
+        ahead = time.monotonic() + 1.5
+        rows = ladder.drive(self.port, 1, 1, io.StringIO(), start_at=ahead)
+        self.assertTrue(all(r["start"] >= 0 for r in rows))
+        self.assertLess(ladder.summary(rows, 1)["window_s"], 2.5)      # one retry second, not the wait before the start
 
     def test_summary_of_nothing(self):
         self.assertEqual(ladder.summary([dict(error="x")], 3), dict(clients=3, replies=0, errors=1, retries=0))

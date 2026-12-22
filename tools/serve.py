@@ -13,6 +13,21 @@ PAIRED = ("fable",)  # builds with the paired kernel (patch 22): same output, ab
 WIDE = ("fable",)  # builds with the wide-verification repairs (patches 10 and 15)
 
 
+WIDE_MARK = "They are a point proposal without scores"  # a line that patch 15 adds to spec.cpp
+
+
+def wide_ready(exe):
+    """True when the source tree that build.sh leaves beside this binary has the wide-path repairs.
+
+    --build can point the fable profile at any folder under runs/, including a build that gives wrong
+    text with wide verification on. The profile name alone therefore proves nothing."""
+    source = Path(exe).parent.parent / "source" / "src" / "models" / "qwen4" / "spec.cpp"
+    try:
+        return WIDE_MARK in source.read_text(errors="replace")
+    except OSError:
+        return False
+
+
 def command(profile, port, ctx, vision=True, draft=True, build=None, wide=False):
     """Flags and environment for one server. build names the folder under runs/, default the profile.
 
@@ -64,7 +79,8 @@ def main():
     parser.add_argument("--wide", action="store_true",
                         help="Fable only: verify long suffix matches in one round. About 1.9x on copied or "
                              "lightly edited text; replies can differ from the default for the same request")
-    parser.add_argument("--dry-run", action="store_true", help="Show flags without accessing GPU or files")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Show flags without accessing the GPU or model files")
     args = parser.parse_args()
     if not re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", args.gpu):
         parser.error("Expected one full GPU UUID")
@@ -72,6 +88,9 @@ def main():
         parser.error("--wide needs the fable profile")
     flags, extra = command(args.profile, args.port, args.ctx, not args.text_only, not args.no_drafter,
                            args.build, args.wide)
+    if args.wide and not wide_ready(flags[0]):
+        parser.error("--wide needs a build whose source has patches 10 and 15; the source beside "
+                     f"{Path(flags[0]).parent.parent.name} does not, or is missing")
     if args.dry_run:
         print(flags, extra)
         return

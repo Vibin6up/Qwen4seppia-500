@@ -1,17 +1,19 @@
 """Concurrency ladder for one local OpenAI-compatible server. Never execute returned code or tools.
 
 N clients send the 60 sampled chats that bench2.py times, split round-robin, each client one request at
-a time. All clients start together. The same requests are sent whatever N is, so 1, 2, 4 and 8 clients
-can be compared: the aggregate rate is all completion tokens over the wall window from the first send to
-the last reply, and the per-reply rates are bench2's. Laps repeat the set with other seeds for a longer
+a time. All clients start together. With --clients the same requests are sent whatever N is. The
+aggregate rate is all completion tokens over the wall window from the first send to the last reply, and
+the per-reply rates are bench2's. Laps repeat the set with other seeds for a longer
 window. A full queue (HTTP 503) is retried after a second and counted.
 
 --levels 1,2,4,8 runs several levels one after another against the same server, each into its own file
 beside OUTPUT (name-c1.jsonl, name-c2.jsonl, ...), in the order given. Level k uses laps k, k+1, ... so no
-level repeats another level's seeds; the prompts repeat, and each row records its cached prompt tokens.
+level repeats another level's seeds; the prompts repeat, so later levels can meet cached prompts (each
+row records its cached prompt tokens). Balance the order across runs: up on one card, down on the other.
 """
 import argparse
 import copy
+import http.client
 import json
 import threading
 import time
@@ -63,7 +65,8 @@ def summary(rows, clients):
 def one(port, task, zero, retries, timeout, start_at=None):
     """Send one request, retrying while the queue is full. Times are seconds after the common start."""
     stage, name, body, expected = task
-    tried, start = 0, time.monotonic()      # the wait for a queue place counts as this request's time
+    # The wait for a queue place counts as this request's time, from the common start for a first request.
+    tried, start = 0, max(time.monotonic(), start_at or 0)
     while True:
         try:
             row = bench2.run(port, stage, name, body, expected, timeout=timeout, start_at=start_at)
@@ -75,11 +78,10 @@ def one(port, task, zero, retries, timeout, start_at=None):
                 continue
             row = dict(stage=stage, name=name, error=str(error)[:300])
             break
-        except OSError as error:
+        except (OSError, http.client.HTTPException, ValueError, KeyError) as error:
+            # A broken stream or a malformed event is a failed reply, not a lost client.
             row = dict(stage=stage, name=name, error=f"{type(error).__name__}: {error}"[:300])
             break
-    if start_at is not None:
-        start = max(start, start_at)
     row.update(start=start - zero, end=time.monotonic() - zero, retries=tried)
     return row
 
@@ -102,6 +104,13 @@ def drive(port, clients, laps, out, start_at=None, retries=30, timeout=600, firs
         thread.start()
     for thread in threads:
         thread.join()
+    lost = len(tasks(laps, first)) - len(rows)
+    if lost:        # a client died on something unforeseen: say so in the rows, never report fewer silently
+        for _ in range(lost):
+            row = dict(stage="lost", name="", error="client stopped before sending or recording this request",
+                       start=0.0, end=time.monotonic() - zero, retries=0, client=-1)
+            rows.append(row)
+            print(json.dumps(row), file=out, flush=True)
     return rows
 
 
