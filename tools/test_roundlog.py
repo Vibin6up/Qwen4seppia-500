@@ -2,6 +2,8 @@
 import contextlib
 import io
 import json
+import math
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -46,6 +48,15 @@ def path_line(*reasons):
     return dict(req=2, tree=False, wide=True, when="start", reasons=list(reasons), temperature=1,
                 top_k=0, top_p=1, min_p=0, presence_penalty=0, frequency_penalty=0.01,
                 repeat_penalty=1, logit_bias=0)
+
+
+def dist(**change):
+    """A root distribution with a filtered third token."""
+    d = dict(v=1, req=1, round=0, seed=17, ctr=0, sampler="race", temperature=0.8, token=7,
+             id=[7, 3, 9], logit=[25.5, 21.375, 18.25], prob=[.9, .1, 0.0], node_tok=[9, 7],
+             node_par=[-1, 0], node_dep=[0, 1], cand=list(range(16)) * 2, q=[.05] * 32)
+    d.update(change)
+    return d
 
 
 class RoundLog(unittest.TestCase):
@@ -112,6 +123,82 @@ class RoundLog(unittest.TestCase):
         self.assertEqual(roundlog.summarize([r])["gpu"], {})
         self.assertEqual(set(roundlog.group([r, rounds()], "temp")),
                          {"temperature 0", "temperature 0.8"})
+
+    def test_stop_reasons(self):
+        r = rounds()
+        # Round 0 stops at node 1, which has verified child 3. Round 1 stops at a token outside the list.
+        self.assertEqual(roundlog.summarize([r])["stops"],
+                         {4: {"not offered": 1}, 8: {"absent from list": 1}})
+        _, tree, _ = next(roundlog.nodes(r))
+        self.assertEqual(roundlog.stop_reason(r, 0, tree, [2]), 2)    # node 6 below 2 was not verified
+        self.assertEqual(roundlog.stop_reason(rounds(acc=[2, 2, 15, 0]), 0, tree, [1, 3]), 3)
+        self.assertIsNone(roundlog.stop_reason(rounds(term=[1, 0, 0, 1]), 0, tree, [1]))
+        self.assertEqual(roundlog.summarize([rounds(temperature=0, u=[], prob=[])])["stops"], {})
+
+    def test_race_request(self):
+        r = rounds(sampler="race", ze_rank=1, ze_beta=.25, ze_qtemp=.8, ze_scorer="raw", width=4, u=[])
+        self.assertTrue(roundlog.valid_rounds(r))
+        self.assertFalse(roundlog.valid_rounds(rounds(sampler="race")))
+        self.assertEqual(roundlog.draws(r, 0), [])
+
+    def test_race_reference(self):
+        # Bit patterns printed by tests/cpu/ze.cpp.
+        def bits(x):
+            return struct.unpack("<I", struct.pack("<f", x))[0]
+        for (seed, position, token), e, score in (((17, 0, 0), 0x3fb926a0, 0x41d2cc00),
+                                                  ((17, 3, 248000), 0x402e81f4, 0x41cdb9ae),
+                                                  ((123456789, 1000, 42), 0x3f7ab603, 0x41d5eac1)):
+            x = roundlog.exponential(seed, position, token)
+            self.assertEqual(bits(x), e)
+            self.assertEqual(bits(roundlog.f32(roundlog.f32(21.375 * 1.25) - roundlog.log_pos(x))), score)
+        # E is an Exp(1) variate.
+        mean = sum(roundlog.exponential(5, 0, i) for i in range(20000)) / 20000
+        self.assertAlmostEqual(mean, 1, delta=.03)
+
+    def test_replay(self):
+        good = dist(token=roundlog.race_scores(dist(), 17)[0][1])
+        other = 7 if good["token"] == 3 else 3
+        r = roundlog.ze_replay([good, dist(token=other, round=5), dist(sampler="cdf", token=9)])
+        self.assertEqual((r["rounds"], r["race"]), (3, 2))
+        self.assertEqual(r["wrong"], [(1, 5, other, good["token"])])
+        # Filtered tokens never win, equal scores go to the smaller id.
+        self.assertNotIn(9, [i for _, i in roundlog.race_scores(dist(), 17)])
+        for name in ("ordinary", "ZE, q as is", "ZE, q at request T"):
+            self.assertLessEqual(r["hits"][name, 1], r["hits"][name, 3])
+        path = self.write(("HFDIST", good), ("HFDIST", dist(q=[1])), "HFDIST {}\n")
+        data, bad = roundlog.read(path)
+        self.assertEqual((len(data["HFDIST"]), bad), (1, 2))
+        for lines, code in (([("HFDIST", good)], 0), ([("HFDIST", dist(token=other))], 1), ([], 1)):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(roundlog.main([str(self.write(*lines)), "--ze-replay"]), code)
+            self.assertIn("[ze-replay]", out.getvalue())
+
+    def test_tree_check(self):
+        # Two lists are known, the root and its best child. The third node comes from the lists too.
+        q = [(16 - i) / 136 for i in range(16)]
+        phi = roundlog.log_phi(range(16), q, 17, 0, .25, 1.0)
+        self.assertAlmostEqual(sum(math.exp(x) for x in phi), 1)
+        first = max(range(16), key=lambda i: phi[i])
+        d = dist(node_tok=[9, first], cand=list(range(16)) * 2, q=q * 2)
+        below = roundlog.log_phi(range(16), q, 17, 1, .25, 1.0)
+        options = [(x, 0, i) for i, x in enumerate(phi) if i != first]
+        options += [(phi[first] + x, 1, i) for i, x in enumerate(below)]
+        _, par, tok = max(options)
+        built = [dict(tok=first, par=0), dict(tok=tok, par=par)] + [dict(tok=-1, par=0)] * 5
+        r = rounds(sampler="race", ze_rank=1, ze_beta=.25, ze_qtemp=1.0, u=[])
+        self.assertEqual(roundlog.tree_check(d, r, built), (2, None))
+        built[1] = dict(tok=tok, par=1 - par)
+        self.assertEqual(roundlog.tree_check(d, r, built)[0], 2)
+        self.assertIsNotNone(roundlog.tree_check(d, r, built)[1])
+
+    def test_equal_drafter_hits_first(self):
+        d = dist(id=list(range(16)), logit=[16 - .5 * i for i in range(16)], temperature=1.0)
+        w = [math.exp(z) for z in d["logit"]]
+        d["prob"] = [x / sum(w) for x in w]
+        d["q"] = d["prob"] * 2
+        r = roundlog.ze_replay([d])
+        self.assertEqual(r["hits"]["ZE, q as is", 1], 1)
 
     def test_report(self):
         empty = rounds(n=0, bad=0, u=[], path=[], prob=[], **{k: [] for k in roundlog.ROUND_KEYS +

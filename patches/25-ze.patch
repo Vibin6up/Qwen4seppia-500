@@ -1,0 +1,2942 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -314,6 +314,7 @@
+     src/kernels/head/bitmask.cu
+     src/kernels/head/penalties.cu
+     src/kernels/head/pruned_unembed.cu
++    src/kernels/head/race.cu
+     src/kernels/head/radix.cu
+     src/kernels/head/select.cu
+   )
+@@ -573,6 +574,7 @@
+   seppia_add_test(cpu models_qwen4 tests/cpu/models_qwen4.cpp seppia_model_qwen4_host seppia_models_common_host seppia_gpu_host)
+   seppia_add_test(cpu qwen4_mtp_window tests/cpu/qwen4_mtp_window.cpp seppia_core_host)
+   seppia_add_test(cpu scorer_files tests/cpu/scorer_files.cpp seppia_core_host)
++  seppia_add_test(cpu ze tests/cpu/ze.cpp seppia_core_host)
+   seppia_add_test(cpu hftrace tests/cpu/hftrace.cpp seppia_core_host nlohmann_json::nlohmann_json)
+   seppia_add_test(cpu qwen4_verify_index tests/cpu/qwen4_verify_index.cpp seppia_core_host)
+   if(SEPPIA_ENABLE_CUDA)
+@@ -633,6 +635,7 @@
+     seppia_add_test(l0 kernels_attn_prefill tests/l0/kernels_attn_prefill.cpp seppia_kernels_attn seppia_gpu_cuda)
+     seppia_add_test(l0 kernels_gqa_qsa tests/l0/kernels_gqa_qsa.cpp seppia_kernels_attn seppia_gpu_cuda)
+     seppia_add_test(l0 kernels_head_sample tests/l0/kernels_head_sample.cpp seppia_kernels_head seppia_gpu_cuda)
++    seppia_add_test(l0 kernels_race tests/l0/kernels_race.cpp seppia_kernels_head seppia_gpu_cuda)
+     seppia_add_test(l0 kernels_pruned_unembed tests/l0/kernels_pruned_unembed.cpp seppia_kernels_head seppia_kernels_dense seppia_gpu_cuda)
+     seppia_add_test(l0 dflash2_kernels tests/l0/dflash2_kernels.cpp seppia_models_common seppia_gpu_cuda)
+     seppia_add_test(l0 kernels_draft_block tests/l0/kernels_draft_block.cpp seppia_model_inkling2 seppia_gpu_cuda)
+--- a/src/core/hftrace.h
++++ b/src/core/hftrace.h
+@@ -6,11 +6,15 @@
+ //   HF_TRACE=1         one "HFTRACE {json}" line per request: lifecycle timestamps
+ //   HF_ROUNDS=1        one "HFROUNDS {json}" line per request: a record of every verification round
+ //   HF_ROUND_EVENTS=1  implies HF_ROUNDS and adds GPU phase times from CUDA events
++//   HF_ROUND_DIST=1    implies HF_ROUNDS and adds one "HFDIST {json}" line per tree round of a sampled
++//                      request: the target's root distribution and the drafter's candidates
+ //
+ // Output goes to stderr. Records are collected in preallocated memory and printed by the scheduler
+ // thread after the request has finished. HFROUNDS holds token ids, so use synthetic prompts only.
+ // No CUDA types here: this header is shared by host-only and CUDA translation units.
+ 
++#include "core/hfze.h"
++
+ #include <algorithm>
+ #include <charconv>
+ #include <chrono>
+@@ -34,7 +38,8 @@
+ // Read once, during static initialisation.
+ inline const bool k_trace = switch_on("HF_TRACE");
+ inline const bool k_events = switch_on("HF_ROUND_EVENTS");
+-inline const bool k_rounds = switch_on("HF_ROUNDS") || k_events;
++inline const bool k_dist = switch_on("HF_ROUND_DIST");
++inline const bool k_rounds = switch_on("HF_ROUNDS") || k_events || k_dist;
+ 
+ inline int64_t now_ns() noexcept {
+     return std::chrono::duration_cast<std::chrono::nanoseconds>(
+@@ -63,6 +68,15 @@
+     char b[32];
+     s.append(b, static_cast<std::size_t>(std::snprintf(b, sizeof(b), "%.5g", v)));
+ }
++// Enough digits to read the same float back.
++inline void put_exact(std::string& s, float v) {
++    if (!std::isfinite(v)) {
++        s += "null";
++        return;
++    }
++    char b[32];
++    s.append(b, static_cast<std::size_t>(std::snprintf(b, sizeof(b), "%.9g", static_cast<double>(v))));
++}
+ inline void put_key(std::string& s, std::string_view key) {
+     if (s.back() != '{') s += ',';
+     s += '"';
+@@ -336,6 +350,27 @@
+ inline Side* g_side_dev = nullptr;
+ inline Side* g_side_host = nullptr;
+ 
++// HF_ROUND_DIST: written on the device for each sampled tree round. First the filtered distribution of
++// the root row, then the drafter's list at each node the selector expanded, in selection order and
++// before any Phi transform. q is conditional on the node and may sum to less than one.
++struct Dist {
++    static constexpr int k_top = 64;
++    static constexpr int k_expanded = k_nodes - 1;
++    int32_t top_k;
++    int32_t id[k_top];
++    float logit[k_top];
++    float prob[k_top];
++    int32_t token[k_expanded];
++    int32_t cand[k_expanded * k_list];
++    float q[k_expanded * k_list];
++    int8_t parent[k_expanded];
++    int8_t depth[k_expanded];
++    int8_t expanded[k_expanded];
++};
++static_assert(std::is_trivially_copyable_v<Dist>);
++inline Dist* g_dist_dev = nullptr;
++inline Dist* g_dist_host = nullptr;
++
+ // Match length and count of the latest wide suffix draft.
+ inline int g_wide_len = 0;
+ inline int g_wide_count = 0;
+@@ -386,7 +421,10 @@
+         : rows_(new Round[static_cast<std::size_t>(capacity)]), capacity_(capacity) {}
+ 
+     void open(uint32_t request, uint64_t seed, float temperature, int top_k, float top_p,
+-              float min_p, int32_t first_token) noexcept {
++              float min_p, int32_t first_token, const hfze::Switches& law = {}) {
++        law_ = law;
++        n_dist_ = dist_dropped_ = 0;
++        if (law.dist && dist_ == nullptr) dist_.reset(new DistRow[k_dist_capacity]);
+         request_ = request;
+         seed_ = seed;
+         temperature_ = temperature;
+@@ -465,6 +503,19 @@
+             r.has_tree = false;
+         }
+     }
++    // Root distribution of the current round. Call after tree().
++    void dist(const Dist& d, int32_t first_token) noexcept {
++        if (dist_ == nullptr) return;
++        if (n_dist_ >= k_dist_capacity) {
++            ++dist_dropped_;
++            return;
++        }
++        DistRow& row = dist_[static_cast<std::size_t>(n_dist_++)];
++        row.round = n_;
++        row.token = first_token;
++        row.counter = slot().counter;
++        row.d = d;
++    }
+     void outcome(int emitted, bool terminal) noexcept {
+         Round& r = slot();
+         r.emitted = static_cast<int16_t>(emitted);
+@@ -485,15 +536,28 @@
+     int size() const noexcept { return n_; }
+ 
+     std::string line(std::string_view id, bool events = k_events) const;
++    std::string dist_line(int index) const;
++    int dist_size() const noexcept { return n_dist_; }
+ 
+     void flush(std::string_view id) {
+         if (!opened_) return;
+         opened_ = in_round_ = false;
+         std::string s = line(id);
+         write_line(s);
++        for (int i = 0; i < n_dist_; ++i) {
++            s = dist_line(i);
++            write_line(s);
++        }
+     }
+ 
++    static constexpr int k_dist_capacity = 4096;
++
+   private:
++    struct DistRow {
++        uint64_t counter;
++        int32_t round, token;
++        Dist d;
++    };
+     Round& slot() noexcept { return rows_[static_cast<std::size_t>(n_)]; }
+     static int8_t rank_of(const Side& s, int list, int32_t token) noexcept {
+         if (list < 0 || list >= k_nodes - 1) return -1;
+@@ -512,6 +576,9 @@
+     float temperature_ = 0.0f, top_p_ = 1.0f, min_p_ = 0.0f;
+     int top_k_ = 0;
+     int32_t first_token_ = 0;
++    hfze::Switches law_{};
++    std::unique_ptr<DistRow[]> dist_;    // HF_ROUND_DIST only. Pages are touched as rounds arrive
++    int n_dist_ = 0, dist_dropped_ = 0;
+ };
+ 
+ inline std::string RoundLog::line(std::string_view id, bool events) const {
+@@ -530,6 +597,17 @@
+     field_int(s, "n", n_);
+     field_int(s, "dropped", dropped_);
+     field_int(s, "bad", bad_);
++    // The configured law. It applies to sampled requests, greedy ones ignore it. With ze_rank the node
++    // masses are logarithms of Phi path scores.
++    field_str(s, "sampler", law_.race ? "race" : "cdf");
++    field_int(s, "ze_rank", law_.rank ? 1 : 0);
++    if (law_.rank) {
++        field_float(s, "ze_beta", law_.beta);
++        field_float(s, "ze_qtemp", law_.qtemp > 0.0f ? law_.qtemp : temperature_);
++        field_str(s, "ze_scorer", law_.scorer_ze ? "ze" : "raw");
++    }
++    field_int(s, "width", law_.width);
++    if (law_.dist) field_int(s, "dist_dropped", dist_dropped_);
+ 
+     const auto each = [&](std::string_view key, auto&& put) {
+         put_key(s, key);
+@@ -571,10 +649,10 @@
+         }
+     }
+ 
+-    // Draw for depth d of round i: u[ctr[i] - ctr[0] + d] / 2^24.
++    // Draw for depth d of round i: u[ctr[i] - ctr[0] + d] / 2^24. Empty for the race law.
+     put_key(s, "u");
+     s += '[';
+-    if (temperature_ > 0.0f && n_ > 0) {
++    if (temperature_ > 0.0f && n_ > 0 && !law_.race) {
+         uint64_t hi = rows_[0].counter;
+         for (int i = 0; i < n_; ++i) hi = std::max(hi, rows_[static_cast<std::size_t>(i)].counter);
+         for (uint64_t c = rows_[0].counter; c < hi + k_nodes; ++c) {
+@@ -619,6 +697,45 @@
+     s += '}';
+     return s;
+ }
++
++inline std::string RoundLog::dist_line(int index) const {
++    const DistRow& row = dist_[static_cast<std::size_t>(index)];
++    const Dist& d = row.d;
++    std::string s = "HFDIST {";
++    s.reserve(4096);
++    field_int(s, "v", 1);
++    field_int(s, "req", request_);
++    field_int(s, "round", row.round);
++    put_key(s, "seed");
++    put_uint(s, seed_);
++    field_int(s, "ctr", static_cast<int64_t>(row.counter));
++    field_str(s, "sampler", law_.race ? "race" : "cdf");
++    put_key(s, "temperature");
++    put_exact(s, temperature_);
++    field_int(s, "token", row.token);    // the target's pick at the root
++    const auto list = [&](std::string_view key, int n, auto&& put) {
++        put_key(s, key);
++        s += '[';
++        for (int i = 0; i < n; ++i) {
++            if (i) s += ',';
++            put(i);
++        }
++        s += ']';
++    };
++    const int k = std::clamp(d.top_k, 0, Dist::k_top);
++    list("id", k, [&](int i) { put_int(s, d.id[i]); });
++    list("logit", k, [&](int i) { put_exact(s, d.logit[i]); });
++    list("prob", k, [&](int i) { put_exact(s, d.prob[i]); });
++    int n = 0;
++    while (n < Dist::k_expanded && d.expanded[n] != 0) ++n;
++    list("node_tok", n, [&](int i) { put_int(s, d.token[i]); });
++    list("node_par", n, [&](int i) { put_int(s, d.parent[i]); });
++    list("node_dep", n, [&](int i) { put_int(s, d.depth[i]); });
++    list("cand", n * k_list, [&](int i) { put_int(s, d.cand[i]); });
++    list("q", n * k_list, [&](int i) { put_exact(s, d.q[i]); });
++    s += '}';
++    return s;
++}
+ 
+ // Null unless HF_ROUNDS is set. Allocated on the first decode.
+ inline RoundLog* g_round_log = nullptr;
+--- /dev/null
++++ b/src/core/hfze.h
+@@ -0,0 +1,91 @@
++#pragma once
++
++// Switches of the shared-randomness sampler and the Zero Entropy draft ranking. All default to today's
++// behaviour. They are read once per process, and an unknown value stops the start.
++//
++//   HF_SAMPLER=cdf|race         target law for sampled Qwen4 requests (kernels/head/ze.cuh)
++//   HF_ZE_RANK=0|1              pick draft tree nodes with Phi. Needs HF_SAMPLER=race
++//   HF_ZE_BETA=<float>          sharpness of Phi, default 0.25
++//   HF_ZE_QTEMP=request|none|<float>  temperature applied to the drafter's probabilities before Phi.
++//                               The learned scorers already see the request temperature: "none" keeps
++//                               their output, "request" (default) applies it once more
++//   HF_ZE_SCORER=raw|ze         inputs of the 4-or-8-row rule: today's path masses, or Phi path scores
++//   HF_WIDTH=4|8                fixed number of verified rows for sampled tree rounds. Unset: adaptive
++//   HF_ROUND_DIST=1             implies HF_ROUNDS and prints HFDIST lines: the target's root
++//                               distribution and the drafter's candidates for each tree round
++// No CUDA types here.
++
++#include <charconv>
++#include <cmath>
++#include <cstdlib>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++
++namespace seppia::hfze {
++
++struct Switches {
++    bool race = false;
++    bool rank = false;
++    float beta = 0.25f;
++    float qtemp = 0.0f;    // 0: the request temperature
++    bool scorer_ze = false;
++    int width = 0;         // 0: adaptive
++    bool dist = false;
++
++    // The draft selector has a second instantiation for these. Otherwise the kernel is the usual one.
++    bool needs_selector_variant() const noexcept { return rank || width != 0 || dist; }
++};
++
++// get(name) returns the value of a variable, empty when it is unset.
++template <class Get>
++Switches parse(Get&& get) {
++    Switches s;
++    const auto choose = [&](const char* name, std::string_view zero, std::string_view one) {
++        const std::string_view v = get(name);
++        if (v.empty() || v == zero) return false;
++        if (v == one) return true;
++        throw std::runtime_error(std::string(name) + "=" + std::string(v) + ": expected " +
++                                 std::string(zero) + " or " + std::string(one));
++    };
++    const auto number = [&](const char* name, std::string_view v, float low, float high) {
++        float x = 0.0f;
++        const auto r = std::from_chars(v.data(), v.data() + v.size(), x);
++        if (r.ec != std::errc{} || r.ptr != v.data() + v.size() || !(x >= low && x <= high)) {
++            throw std::runtime_error(std::string(name) + "=" + std::string(v) + ": expected a number from " +
++                                     std::to_string(low) + " to " + std::to_string(high));
++        }
++        return x;
++    };
++    s.race = choose("HF_SAMPLER", "cdf", "race");
++    s.rank = choose("HF_ZE_RANK", "0", "1");
++    s.scorer_ze = choose("HF_ZE_SCORER", "raw", "ze");
++    s.dist = choose("HF_ROUND_DIST", "0", "1");
++    if (const std::string_view v = get("HF_ZE_BETA"); !v.empty()) {
++        s.beta = number("HF_ZE_BETA", v, 1e-3f, 1e3f);
++    }
++    if (const std::string_view v = get("HF_ZE_QTEMP"); v == "none") {
++        s.qtemp = 1.0f;
++    } else if (!v.empty() && v != "request") {
++        s.qtemp = number("HF_ZE_QTEMP", v, 0.05f, 20.0f);
++    }
++    if (const std::string_view v = get("HF_WIDTH"); v == "4" || v == "8") {
++        s.width = v[0] - '0';
++    } else if (!v.empty()) {
++        throw std::runtime_error("HF_WIDTH=" + std::string(v) + ": expected 4 or 8");
++    }
++    if (s.rank && !s.race) throw std::runtime_error("HF_ZE_RANK=1 needs HF_SAMPLER=race");
++    if (s.scorer_ze && !s.rank) throw std::runtime_error("HF_ZE_SCORER=ze needs HF_ZE_RANK=1");
++    return s;
++}
++
++// First called while the engine loads, so a bad value is reported there.
++inline const Switches& switches() {
++    static const Switches s = parse([](const char* name) {
++        const char* v = std::getenv(name);
++        return std::string_view(v != nullptr ? v : "");
++    });
++    return s;
++}
++
++}  // namespace seppia::hfze
+--- a/src/engine/live.cpp
++++ b/src/engine/live.cpp
+@@ -179,6 +179,9 @@
+                                    &shared_weights, draft_ctx, runtime_->stream());
+         }
+         if (drafter_ && runtime_->family_name() == "qwen4") dflash2::check_scorer_files();
++        if (hfze::switches().race && runtime_->family_name() != "qwen4") {
++            throw std::runtime_error("HF_SAMPLER=race is implemented for qwen4 only");
++        }
+         runtime_->bind_drafter(drafter_.get());
+ 
+         log::progress("load", "done=0 total=0 label=warmup");
+--- a/src/kernels/head/head_device.cuh
++++ b/src/kernels/head/head_device.cuh
+@@ -328,4 +328,8 @@
+ void launch_qstats(const float* draft_logits, int rows, int vocab, int64_t stride,
+                    float temperature, const WorkspaceView& ws, float* qstats_out, Stream stream);
+ 
++// Keys below the returned per-row threshold are cut by top-k, top-p or min-p. Null when nothing is cut.
++const uint32_t* launch_thresholds(const float* logits, int rows, int vocab, int64_t stride, float inv_t,
++                                  const SamplingParams& params, const WorkspaceView& ws, Stream stream);
++
+ }  // namespace seppia::kernels::head::detail
+--- /dev/null
++++ b/src/kernels/head/race.cu
+@@ -0,0 +1,347 @@
++// Samplers of the race law (HF_SAMPLER=race). The pick for a position depends on the logits, the request
++// seed, the position and the token ids only, so every path below gives the same token for the same
++// logits. kernels/head/ze.cuh has the definition.
++#include "core/check.h"
++#include "core/cuda_check.h"
++#include "core/hftrace.h"
++#include "kernels/head/head_device.cuh"
++#include "kernels/head/race.h"
++#include "kernels/head/ze.cuh"
++
++#include <algorithm>
++#include <cstdint>
++
++namespace seppia::kernels::head {
++namespace {
++
++using namespace detail;
++
++// Called by one whole warp, lanes 0 to 31 of the block. Every lane returns the pick.
++__device__ __forceinline__ int32_t pick_lanes(const int32_t* ids, const float* vals, const float* probs,
++                                              int k, float inv_t, unsigned long long seed,
++                                              unsigned long long position) {
++    float best = -CUDART_INF_F;
++    int32_t token = INT_MAX;
++    for (int i = static_cast<int>(threadIdx.x); i < k; i += 32) {
++        if (probs[i] > 0.0f) {
++            update_best(ze::race_score(vals[i], inv_t, seed, position, ids[i]), ids[i], best, token);
++        }
++    }
++    warp_argmax(best, token);
++    return token == INT_MAX ? ids[0] : token;
++}
++
++// Filter by lane 0, then the pick. Safe to repeat within one kernel.
++__device__ __forceinline__ int32_t sample_row(const int32_t* ids, const float* vals, int k,
++                                              float temperature, float top_p, float min_p,
++                                              unsigned long long seed, unsigned long long position,
++                                              float* shared_probs) {
++    __syncthreads();
++    if (threadIdx.x == 0) ze::sorted_topk_probs(vals, k, temperature, top_p, min_p, shared_probs);
++    __syncthreads();
++    return pick_lanes(ids, vals, shared_probs, k, ze::inverse_temperature(temperature), seed, position);
++}
++
++__global__ void __launch_bounds__(32)
++race_topk_kernel(const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_vals, int top_k,
++                 float temperature, float top_p, float min_p, unsigned long long seed,
++                 unsigned long long position, int32_t* __restrict__ out) {
++    __shared__ float probs[k_max_pruned_topk];
++    const std::size_t r = blockIdx.x;
++    const int32_t token = sample_row(topk_ids + r * top_k, topk_vals + r * top_k, top_k, temperature,
++                                     top_p, min_p, seed, position + r, probs);
++    if (threadIdx.x == 0) out[r] = token;
++}
++
++__global__ void __launch_bounds__(32)
++race_accept_topk_kernel(const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_vals,
++                        int top_k, const int32_t* __restrict__ drafts, int n, float temperature,
++                        float top_p, float min_p, unsigned long long seed, unsigned long long position,
++                        AcceptResult* __restrict__ out) {
++    __shared__ float probs[k_max_pruned_topk];
++    int accepted = 0;
++    for (;;) {
++        const std::size_t off = static_cast<std::size_t>(accepted) * top_k;
++        const int32_t token = sample_row(topk_ids + off, topk_vals + off, top_k, temperature, top_p,
++                                         min_p, seed, position + accepted, probs);
++        if (accepted >= n || token != drafts[accepted]) {
++            if (threadIdx.x == 0) {
++                out->accepted = accepted;
++                out->next = token;
++            }
++            return;
++        }
++        ++accepted;
++    }
++}
++
++// SideT is empty unless HF_ROUNDS is set.
++template <class... SideT>
++__global__ void __launch_bounds__(32)
++race_accept_tree_kernel(const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_vals,
++                        int top_k, const TreeSpec* __restrict__ tree, float temperature, float top_p,
++                        float min_p, unsigned long long seed, unsigned long long position,
++                        AcceptResult* __restrict__ accept_out, TreeCommit* __restrict__ commit_out,
++                        int32_t* __restrict__ emitted_out, SideT*... side) {
++    __shared__ float probs[k_max_pruned_topk];
++    const bool lead = threadIdx.x == 0;
++    const int n_nodes = tree->num_nodes;
++    int cur = 0;
++    int accepted = 0;
++    if (lead) commit_out->path[0] = 0;
++    for (;;) {
++        const int32_t* ids = topk_ids + static_cast<std::size_t>(cur) * top_k;
++        const float* vals = topk_vals + static_cast<std::size_t>(cur) * top_k;
++        const int32_t token = sample_row(ids, vals, top_k, temperature, top_p, min_p, seed,
++                                         position + accepted, probs);
++        if (lead) {
++            emitted_out[accepted] = token;
++            if constexpr (sizeof...(side) > 0) {
++                float p = 0.0f;
++                for (int k = 0; k < top_k; ++k) {
++                    if (ids[k] == token) p = probs[k];
++                }
++                ((side->target_prob[accepted] = p), ...);
++            }
++        }
++        int next = -1;
++        for (int c = cur + 1; c < n_nodes; ++c) {
++            if (((tree->child_mask[cur] >> c) & 1) != 0 && tree->tokens[c] == token) {
++                next = c;
++                break;
++            }
++        }
++        if (next < 0) {
++            if (lead) {
++                accept_out->accepted = accepted;
++                accept_out->next = token;
++                commit_out->count = accepted + 1;
++            }
++            return;
++        }
++        ++accepted;
++        if (lead) commit_out->path[accepted] = static_cast<int16_t>(next);
++        cur = next;
++    }
++}
++
++// One row of full-vocabulary logits (grammar masks, penalties, first token). Collects the top-k in the
++// order of the top-k kernels, value first and then smaller id, and samples as they do. st holds the k-th
++// largest key and how many entries with exactly that key belong to the top-k.
++__global__ void __launch_bounds__(k_fast)
++race_full_topk_kernel(const float* __restrict__ logits, int vocab, int64_t stride, int top_k,
++                      float temperature, float top_p, float min_p, unsigned long long seed,
++                      unsigned long long position, const TruncState* __restrict__ st,
++                      int32_t* __restrict__ out) {
++    __shared__ float vals[k_max_pruned_topk];
++    __shared__ float probs[k_max_pruned_topk];
++    __shared__ int32_t ids[k_max_pruned_topk];
++    __shared__ uint32_t sm_above[k_fast_warps];
++    __shared__ uint32_t sm_tied[k_fast_warps];
++    __shared__ int sm_n;
++    const int r = static_cast<int>(blockIdx.x);
++    const int tid = static_cast<int>(threadIdx.x);
++    const int warp = tid >> 5;
++    const uint32_t before = (1u << (tid & 31)) - 1u;
++    const float* row = logits + static_cast<int64_t>(r) * stride;
++    const uint32_t kth = st->kth[r];
++    const int tied_wanted = st->remaining[r];
++    const int tied_base = top_k - tied_wanted;
++    int n_above = 0;
++    int n_tied = 0;
++    for (int v = tid; v - tid < vocab; v += k_fast) {
++        const float x = v < vocab ? row[v] : -CUDART_INF_F;
++        const uint32_t key = float_order_key(x);
++        const bool finite = x > -CUDART_INF_F;
++        const bool above = finite && key > kth;
++        const bool tied = finite && key == kth;
++        if (__syncthreads_or(above || tied) == 0) continue;
++        const uint32_t above_mask = __ballot_sync(0xFFFFFFFFu, above);
++        const uint32_t tied_mask = __ballot_sync(0xFFFFFFFFu, tied);
++        if ((tid & 31) == 0) {
++            sm_above[warp] = above_mask;
++            sm_tied[warp] = tied_mask;
++        }
++        __syncthreads();
++        int a = n_above + __popc(above_mask & before);
++        int t = n_tied + __popc(tied_mask & before);
++        for (int w = 0; w < k_fast_warps; ++w) {
++            const int na = __popc(sm_above[w]);
++            const int nt = __popc(sm_tied[w]);
++            if (w < warp) {
++                a += na;
++                t += nt;
++            }
++            n_above += na;
++            n_tied += nt;
++        }
++        const int slot = above ? a : tied && t < tied_wanted ? tied_base + t : -1;
++        if (slot >= 0 && slot < top_k) {
++            vals[slot] = x;
++            ids[slot] = v;
++        }
++        __syncthreads();
++    }
++    const int n = min(top_k, n_above + min(n_tied, tied_wanted));
++    if (tid == 0) {
++        for (int i = 1; i < n; ++i) {
++            const float x = vals[i];
++            const int32_t id = ids[i];
++            int j = i;
++            for (; j > 0 && better(x, id, vals[j - 1], ids[j - 1]); --j) {
++                vals[j] = vals[j - 1];
++                ids[j] = ids[j - 1];
++            }
++            vals[j] = x;
++            ids[j] = id;
++        }
++        sm_n = n;
++        if (n > 0) ze::sorted_topk_probs(vals, n, temperature, top_p, min_p, probs);
++    }
++    __syncthreads();
++    if (tid >= 32) return;
++    int32_t token = 0;
++    if (sm_n > 0) {
++        token = pick_lanes(ids, vals, probs, sm_n, ze::inverse_temperature(temperature), seed,
++                           position + r);
++    }
++    if (tid == 0) out[r] = token;
++}
++
++// The race over the whole vocabulary, for requests without a usable top-k. thr: smallest kept key.
++__global__ void __launch_bounds__(k_fast)
++race_full_kernel(const float* __restrict__ logits, int vocab, int64_t stride, int parts, float softcap,
++                 float inv_softcap, float inv_t, unsigned long long seed, unsigned long long position,
++                 const uint32_t* __restrict__ thr, SelectPartials* __restrict__ part,
++                 uint32_t* __restrict__ done, int32_t* __restrict__ out) {
++    __shared__ FastReduce red;
++    const int r = blockIdx.y;
++    const int b = blockIdx.x;
++    const float* row = logits + static_cast<int64_t>(r) * stride;
++    const uint32_t thr_r = thr != nullptr ? thr[r] : 0u;
++    float bv = -CUDART_INF_F;
++    int bi = INT_MAX;
++    for_each_part(row, vocab, parts, b, [&](float x, int v) {
++        const float z = transform_logit(x, softcap, inv_softcap, inv_t);
++        if (z == -CUDART_INF_F || float_order_key(z) < thr_r) return;
++        update_best(ze::race_score(z, 1.0f, seed, position + r, v), v, bv, bi);
++    });
++    fast_argmax(bv, bi, red);
++    if (threadIdx.x == 0) {
++        part->v[r][b] = bv;
++        part->i[r][b] = bi;
++    }
++    if (!finish_nparts(&done[r], parts, red)) return;
++    bv = -CUDART_INF_F;
++    bi = INT_MAX;
++    if (threadIdx.x < parts) {
++        bv = const_cast<volatile float&>(part->v[r][threadIdx.x]);
++        bi = const_cast<volatile int32_t&>(part->i[r][threadIdx.x]);
++    }
++    fast_argmax(bv, bi, red);
++    if (threadIdx.x == 0) {
++        out[r] = bi == INT_MAX ? 0 : bi;
++        done[r] = 0u;
++    }
++}
++
++__global__ void __launch_bounds__(1)
++record_root_kernel(const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_vals, int top_k,
++                   float temperature, float top_p, float min_p, hftrace::Dist* __restrict__ out) {
++    __shared__ float probs[k_max_pruned_topk];
++    ze::sorted_topk_probs(topk_vals, top_k, temperature, top_p, min_p, probs);
++    out->top_k = top_k;
++    for (int k = 0; k < top_k; ++k) {
++        out->id[k] = topk_ids[k];
++        out->logit[k] = topk_vals[k];
++        out->prob[k] = probs[k];
++    }
++}
++
++bool has_top_k(const SamplingParams& p, int vocab) noexcept {
++    return p.top_k >= 1 && p.top_k <= k_max_pruned_topk && p.top_k < vocab && p.softcap <= 0.0f;
++}
++
++void check_topk(const void* ids, const void* vals, const void* out, int top_k) {
++    SEPPIA_CHECK(ids != nullptr && vals != nullptr && out != nullptr, "head::race: null pointer");
++    SEPPIA_CHECK(top_k >= 1 && top_k <= k_max_pruned_topk, "head::race: invalid top_k");
++}
++
++}  // namespace
++
++void race_topk(const int32_t* topk_ids, const float* topk_vals, int rows, int top_k,
++               const SamplingParams& params, uint64_t seed, uint64_t position, int32_t* out,
++               Stream stream) {
++    check_topk(topk_ids, topk_vals, out, top_k);
++    SEPPIA_CHECK(rows >= 1, "head::race_topk: invalid rows");
++    race_topk_kernel<<<static_cast<unsigned>(rows), 32, 0, stream>>>(
++        topk_ids, topk_vals, top_k, params.temperature, params.top_p, params.min_p, seed, position, out);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++void race_accept_topk(const int32_t* topk_ids, const float* topk_vals, int m, int top_k,
++                      const int32_t* drafts, const SamplingParams& params, uint64_t seed,
++                      uint64_t position, AcceptResult* out, Stream stream) {
++    check_topk(topk_ids, topk_vals, out, top_k);
++    SEPPIA_CHECK(m >= 1 && m <= k_fast_max_rows && (m == 1 || drafts != nullptr),
++                 "head::race_accept_topk: invalid drafts");
++    race_accept_topk_kernel<<<1, 32, 0, stream>>>(topk_ids, topk_vals, top_k, drafts, m - 1,
++                                                  params.temperature, params.top_p, params.min_p, seed,
++                                                  position, out);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++void race_accept_tree_topk(const int32_t* topk_ids, const float* topk_vals, int top_k,
++                           const TreeSpec* tree, const SamplingParams& params, uint64_t seed,
++                           uint64_t position, AcceptResult* accept_out, TreeCommit* commit_out,
++                           int32_t* emitted_out, Stream stream) {
++    check_topk(topk_ids, topk_vals, accept_out, top_k);
++    SEPPIA_CHECK(tree != nullptr && commit_out != nullptr && emitted_out != nullptr,
++                 "head::race_accept_tree_topk: null pointer");
++    if (hftrace::g_side_dev != nullptr) {
++        race_accept_tree_kernel<hftrace::Side><<<1, 32, 0, stream>>>(
++            topk_ids, topk_vals, top_k, tree, params.temperature, params.top_p, params.min_p, seed,
++            position, accept_out, commit_out, emitted_out, hftrace::g_side_dev);
++    } else {
++        race_accept_tree_kernel<><<<1, 32, 0, stream>>>(
++            topk_ids, topk_vals, top_k, tree, params.temperature, params.top_p, params.min_p, seed,
++            position, accept_out, commit_out, emitted_out);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
++void race_sample(const float* logits, int rows, int vocab, int64_t stride, const SamplingParams& params,
++                 uint64_t seed, uint64_t position, int32_t* out, const Workspace& ws, Stream stream) {
++    SEPPIA_CHECK(rows >= 1 && rows <= k_fast_max_rows && vocab > 0 && stride >= vocab &&
++                     logits != nullptr && out != nullptr && params.temperature > 0.0f,
++                 "head::race_sample: invalid arguments");
++    const WorkspaceView wv = bind_workspace(ws, rows);
++    if (has_top_k(params, vocab)) {
++        SamplingParams only_k{};
++        only_k.top_k = params.top_k;
++        launch_thresholds(logits, rows, vocab, stride, 1.0f, only_k, wv, stream);
++        race_full_topk_kernel<<<static_cast<unsigned>(rows), k_fast, 0, stream>>>(
++            logits, vocab, stride, params.top_k, params.temperature, params.top_p, params.min_p, seed,
++            position, wv.trunc, out);
++    } else {
++        const float inv_t = ze::inverse_temperature(params.temperature);
++        const uint32_t* thr =
++            launch_thresholds(logits, rows, vocab, stride, inv_t, params, wv, stream);
++        race_full_kernel<<<dim3(static_cast<unsigned>(k_fast_parts), static_cast<unsigned>(rows)),
++                           k_fast, 0, stream>>>(
++            logits, vocab, stride, k_fast_parts, params.softcap,
++            params.softcap > 0.0f ? 1.0f / params.softcap : 0.0f, inv_t, seed, position, thr, wv.select,
++            wv.select_done, out);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
++void record_root(const int32_t* topk_ids, const float* topk_vals, int top_k,
++                 const SamplingParams& params, hftrace::Dist* out, Stream stream) {
++    check_topk(topk_ids, topk_vals, out, top_k);
++    record_root_kernel<<<1, 1, 0, stream>>>(topk_ids, topk_vals, top_k, params.temperature, params.top_p,
++                                            params.min_p, out);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++}  // namespace seppia::kernels::head
+--- /dev/null
++++ b/src/kernels/head/race.h
+@@ -0,0 +1,38 @@
++#pragma once
++
++// Race-law samplers (HF_SAMPLER=race), one for each sampled path of the CDF law in head.h. Row r, or
++// depth r of a draft, is output position `position + r`. The caller counts positions: these functions
++// take no SamplerRng and advance nothing.
++
++#include "kernels/head/head.h"
++
++namespace seppia::hftrace {
++struct Dist;
++}
++
++namespace seppia::kernels::head {
++
++void race_topk(const int32_t* topk_ids, const float* topk_vals, int rows, int top_k,
++               const SamplingParams& params, uint64_t seed, uint64_t position, int32_t* out,
++               Stream stream);
++
++// Linear draft of m - 1 tokens. Compares the draft with the picks and never looks at draft probabilities.
++void race_accept_topk(const int32_t* topk_ids, const float* topk_vals, int m, int top_k,
++                      const int32_t* drafts, const SamplingParams& params, uint64_t seed,
++                      uint64_t position, AcceptResult* out, Stream stream);
++
++void race_accept_tree_topk(const int32_t* topk_ids, const float* topk_vals, int top_k,
++                           const TreeSpec* tree, const SamplingParams& params, uint64_t seed,
++                           uint64_t position, AcceptResult* accept_out, TreeCommit* commit_out,
++                           int32_t* emitted_out, Stream stream);
++
++// Full-vocabulary logits, up to 8 rows. With top_k in 1..64 the result equals race_topk on the row's
++// top-k list.
++void race_sample(const float* logits, int rows, int vocab, int64_t stride, const SamplingParams& params,
++                 uint64_t seed, uint64_t position, int32_t* out, const Workspace& ws, Stream stream);
++
++// HF_ROUND_DIST: the filtered distribution of the first row.
++void record_root(const int32_t* topk_ids, const float* topk_vals, int top_k,
++                 const SamplingParams& params, hftrace::Dist* out, Stream stream);
++
++}  // namespace seppia::kernels::head
+--- a/src/kernels/head/radix.cu
++++ b/src/kernels/head/radix.cu
+@@ -593,6 +593,13 @@
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
++const uint32_t* launch_thresholds(const float* logits, int rows, int vocab, int64_t stride, float inv_t,
++                                  const SamplingParams& params, const WorkspaceView& ws, Stream stream) {
++    if (plain_sampling(params, vocab)) return nullptr;
++    launch_truncation(logits, rows, vocab, stride, params.softcap, inv_t, params, false, ws, stream);
++    return ws.trunc->thr;
++}
++
+ }  // namespace detail
+ 
+ void sampling_probs(const float* logits, int rows, int vocab, int64_t logits_stride_elems,
+--- a/src/kernels/head/select.cu
++++ b/src/kernels/head/select.cu
+@@ -2,6 +2,7 @@
+ #include "core/check.h"
+ #include "core/hftrace.h"
+ #include "kernels/head/head_device.cuh"
++#include "kernels/head/ze.cuh"
+ 
+ #include <algorithm>
+ #include <cstdint>
+@@ -343,45 +344,7 @@
+ __device__ __forceinline__ void compute_sorted_topk_probs(const float* vals, int k,
+                                                           float temperature, float top_p,
+                                                           float min_p, float* probs) {
+-    const float inv_t = 1.0f / fmaxf(temperature, 1e-6f);
+-    const float zmax = vals[0] * inv_t;
+-    const float min_z =
+-        (min_p > 0.0f) ? (min_p >= 1.0f ? zmax : fminf(zmax + logf(min_p), zmax)) : -CUDART_INF_F;
+-    float sum = 0.0f;
+-    for (int i = 0; i < k; ++i) {
+-        const float z = vals[i] * inv_t;
+-        const float w = (i == 0 || z >= min_z) ? expf(z - zmax) : 0.0f;
+-        probs[i] = w;
+-        sum += w;
+-    }
+-    if (sum > 0.0f && sum == sum) {
+-        const float inv_sum = 1.0f / sum;
+-        for (int i = 0; i < k; ++i) probs[i] *= inv_sum;
+-    } else {
+-        probs[0] = 1.0f;
+-        for (int i = 1; i < k; ++i) probs[i] = 0.0f;
+-    }
+-    if (top_p > 0.0f && top_p < 1.0f) {
+-        float cdf = 0.0f;
+-        float kept_sum = 0.0f;
+-        for (int i = 0; i < k; ++i) {
+-            const float p = probs[i];
+-            const bool keep = (i == 0) || (p > 0.0f && cdf < top_p);
+-            cdf += p;
+-            if (keep) {
+-                kept_sum += p;
+-            } else {
+-                probs[i] = 0.0f;
+-            }
+-        }
+-        if (kept_sum > 0.0f && kept_sum == kept_sum) {
+-            const float inv_k = 1.0f / kept_sum;
+-            for (int i = 0; i < k; ++i) probs[i] *= inv_k;
+-        } else {
+-            probs[0] = 1.0f;
+-            for (int i = 1; i < k; ++i) probs[i] = 0.0f;
+-        }
+-    }
++    ze::sorted_topk_probs(vals, k, temperature, top_p, min_p, probs);
+ }
+ 
+ __device__ __forceinline__ int32_t sample_cdf_topk(const int32_t* ids, const float* probs, int k,
+--- /dev/null
++++ b/src/kernels/head/ze.cuh
+@@ -0,0 +1,220 @@
++#pragma once
++
++// Shared-randomness sampling ("race" law, HF_SAMPLER=race) and the Zero Entropy draft ranking built
++// on it (arXiv 2612.25280v1). One header for the kernels and the CPU reference, so tests/cpu/ze.cpp runs
++// the lines the kernels compile.
++//
++// The draw for one request, output position and token is a hash of exactly those three values:
++//   E[t,i] = -log U[t,i],  U uniform.
++// The target picks argmax over its support of  z_i / T - log E[t,i]  (z the logits), which is
++// argmin E[t,i] / p_i and has Pr[pick = i] = p_i. Equal scores go to the smaller token id.
++//
++// Everything down to race_score() uses only correctly rounded float add, subtract, multiply and divide
++// without contraction, so host and device agree bit for bit. The filter (exp, log) and the draft score
++// (exp) use library functions and may differ in the last place.
++
++#include <bit>
++#include <climits>
++#include <cmath>
++#include <cstdint>
++#include <limits>
++
++#if defined(__CUDACC__)
++#define SEPPIA_ZE_FN __host__ __device__ __forceinline__
++#else
++#define SEPPIA_ZE_FN inline
++#endif
++
++namespace seppia::kernels::head::ze {
++
++#if defined(__CUDA_ARCH__)
++SEPPIA_ZE_FN float add(float a, float b) { return __fadd_rn(a, b); }
++SEPPIA_ZE_FN float sub(float a, float b) { return __fsub_rn(a, b); }
++SEPPIA_ZE_FN float mul(float a, float b) { return __fmul_rn(a, b); }
++SEPPIA_ZE_FN float div(float a, float b) { return __fdiv_rn(a, b); }
++SEPPIA_ZE_FN int32_t to_bits(float a) { return __float_as_int(a); }
++SEPPIA_ZE_FN float from_bits(int32_t a) { return __int_as_float(a); }
++SEPPIA_ZE_FN int leading_zeros(uint64_t a) { return __clzll(static_cast<long long>(a)); }
++#else
++SEPPIA_ZE_FN float add(float a, float b) { return a + b; }
++SEPPIA_ZE_FN float sub(float a, float b) { return a - b; }
++SEPPIA_ZE_FN float mul(float a, float b) { return a * b; }
++SEPPIA_ZE_FN float div(float a, float b) { return a / b; }
++SEPPIA_ZE_FN int32_t to_bits(float a) { return std::bit_cast<int32_t>(a); }
++SEPPIA_ZE_FN float from_bits(int32_t a) { return std::bit_cast<float>(a); }
++SEPPIA_ZE_FN int leading_zeros(uint64_t a) { return std::countl_zero(a); }
++#endif
++
++inline constexpr float k_neg_inf = -std::numeric_limits<float>::infinity();
++// Separates these draws from the other uses of the same request seed.
++inline constexpr uint64_t k_salt = 0x5A455241ULL;
++
++SEPPIA_ZE_FN uint64_t mix(uint64_t x) {
++    x += 0x9E3779B97F4A7C15ULL;
++    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
++    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
++    return x ^ (x >> 31);
++}
++
++// Same construction as random64() in head_device.cuh. position: output tokens sampled before this one.
++SEPPIA_ZE_FN uint64_t draw_bits(uint64_t seed, uint64_t position, int32_t token) {
++    const uint64_t k = mix(seed ^ (position * 0xD1B54A32D192ED03ULL));
++    return mix(k ^ ((k_salt << 32) | static_cast<uint32_t>(token)));
++}
++
++// 2 atanh(s) for |s| < 0.1716
++SEPPIA_ZE_FN float two_atanh(float s) {
++    const float w = mul(s, s);
++    float r = 1.0f / 9.0f;
++    r = add(mul(r, w), 1.0f / 7.0f);
++    r = add(mul(r, w), 1.0f / 5.0f);
++    r = add(mul(r, w), 1.0f / 3.0f);
++    const float t = add(s, s);
++    return add(t, mul(t, mul(w, r)));
++}
++
++// Natural logarithm of a positive normal float.
++SEPPIA_ZE_FN float log_pos(float x) {
++    const int32_t ix = to_bits(x);
++    const int32_t e = (ix - 0x3F3504F3) >> 23;    // mantissa in [sqrt(1/2), sqrt(2))
++    const float m = from_bits(ix - e * (1 << 23));
++    const float l = two_atanh(div(sub(m, 1.0f), add(m, 1.0f)));
++    const float fe = static_cast<float>(e);
++    return add(mul(fe, 0.693359375f), add(mul(fe, -2.12194440e-4f), l));
++}
++
++// Exp(1) variate from 64 random bits. V = 1 - U keeps 24 significant bits down to 2^-64, so small E,
++// the ones that win a race, are resolved. Large E end at 24 log 2 = 16.6.
++SEPPIA_ZE_FN float exponential(uint64_t bits) {
++    int z = leading_zeros(bits);
++    if (z > 40) z = 40;
++    const float m = add(static_cast<float>(static_cast<uint32_t>(bits >> (40 - z))),
++                        z == 40 ? 0.5f : 0.0f);
++    const float v = mul(m, from_bits((127 - 24 - z) << 23));
++    if (v < 0.25f) return two_atanh(div(v, sub(2.0f, v)));
++    return -log_pos(sub(1.0f, v));
++}
++
++SEPPIA_ZE_FN float exponential(uint64_t seed, uint64_t position, int32_t token) {
++    return exponential(draw_bits(seed, position, token));
++}
++
++SEPPIA_ZE_FN float inverse_temperature(float temperature) {
++    return div(1.0f, temperature > 1e-6f ? temperature : 1e-6f);
++}
++
++// Race score of one supported token. The largest score wins.
++SEPPIA_ZE_FN float race_score(float logit, float inv_t, uint64_t seed, uint64_t position,
++                              int32_t token) {
++    return sub(mul(logit, inv_t), log_pos(exponential(seed, position, token)));
++}
++
++SEPPIA_ZE_FN bool wins(float score, int32_t token, float best_score, int32_t best_token) {
++    return score > best_score || (score == best_score && token < best_token);
++}
++
++// Target pick. ids and logits are sorted by descending logit, probs is the final distribution over them
++// and only decides the support (p > 0).
++SEPPIA_ZE_FN int32_t ze_pick(const int32_t* ids, const float* logits, const float* probs, int k,
++                             float inv_t, uint64_t seed, uint64_t position) {
++    float best = k_neg_inf;
++    int32_t token = INT_MAX;
++    for (int i = 0; i < k; ++i) {
++        if (!(probs[i] > 0.0f)) continue;
++        const float s = race_score(logits[i], inv_t, seed, position, ids[i]);
++        if (wins(s, ids[i], best, token)) {
++            best = s;
++            token = ids[i];
++        }
++    }
++    return token == INT_MAX ? ids[0] : token;
++}
++
++// Final distribution over one row's logits, sorted in descending order: temperature, top-k (the row
++// itself), min-p, then top-p. Shared by every sampler that starts from a top-k list.
++SEPPIA_ZE_FN void sorted_topk_probs(const float* vals, int k, float temperature, float top_p,
++                                    float min_p, float* probs) {
++    const float inv_t = 1.0f / fmaxf(temperature, 1e-6f);
++    const float zmax = vals[0] * inv_t;
++    const float min_z =
++        (min_p > 0.0f) ? (min_p >= 1.0f ? zmax : fminf(zmax + logf(min_p), zmax)) : k_neg_inf;
++    float sum = 0.0f;
++    for (int i = 0; i < k; ++i) {
++        const float z = vals[i] * inv_t;
++        const float w = (i == 0 || z >= min_z) ? expf(z - zmax) : 0.0f;
++        probs[i] = w;
++        sum += w;
++    }
++    if (sum > 0.0f && sum == sum) {
++        const float inv_sum = 1.0f / sum;
++        for (int i = 0; i < k; ++i) probs[i] *= inv_sum;
++    } else {
++        probs[0] = 1.0f;
++        for (int i = 1; i < k; ++i) probs[i] = 0.0f;
++    }
++    if (top_p > 0.0f && top_p < 1.0f) {
++        float cdf = 0.0f;
++        float kept_sum = 0.0f;
++        for (int i = 0; i < k; ++i) {
++            const float p = probs[i];
++            const bool keep = (i == 0) || (p > 0.0f && cdf < top_p);
++            cdf += p;
++            if (keep) {
++                kept_sum += p;
++            } else {
++                probs[i] = 0.0f;
++            }
++        }
++        if (kept_sum > 0.0f && kept_sum == kept_sum) {
++            const float inv_k = 1.0f / kept_sum;
++            for (int i = 0; i < k; ++i) probs[i] *= inv_k;
++        } else {
++            probs[0] = 1.0f;
++            for (int i = 1; i < k; ++i) probs[i] = 0.0f;
++        }
++    }
++}
++
++// ---- Draft ranking ----
++//
++// Phi_i = exp(-beta E_i / q_i) / sum_j exp(-beta E_j / q_j) over candidates with q > 0. A path scores
++// the product of its tokens' Phi; logs are used because the terms underflow. The kernels evaluate the
++// per-candidate functions on 16 lanes and reduce with shuffles.
++
++inline constexpr float k_unranked = -1e30f;    // a candidate with q = 0: after all others, still valid
++
++// q^(1/T) before normalisation. inv_qt = 1 leaves q as it is.
++SEPPIA_ZE_FN float temper(float q, float inv_qt) {
++    if (!(q > 0.0f)) return 0.0f;
++    return inv_qt == 1.0f ? q : expf(logf(q) * inv_qt);
++}
++
++SEPPIA_ZE_FN float rank_term(float q, float beta, uint64_t seed, uint64_t position, int32_t token) {
++    if (!(q > 0.0f)) return k_unranked;
++    const float t = -beta * exponential(seed, position, token) / q;
++    return t > k_unranked ? t : k_unranked;
++}
++
++// log Phi for a candidate list. The total mass of q is kept when a temperature is applied.
++SEPPIA_ZE_FN void ze_rank(const int32_t* ids, const float* q, int k, float beta, float inv_qt,
++                          uint64_t seed, uint64_t position, float* log_phi) {
++    float mass = 0.0f, tempered = 0.0f;
++    for (int i = 0; i < k; ++i) {
++        mass += q[i];
++        tempered += temper(q[i], inv_qt);
++    }
++    const float scale = inv_qt == 1.0f || !(tempered > 0.0f) ? 1.0f : mass / tempered;
++    float top = k_unranked;
++    for (int i = 0; i < k; ++i) {
++        log_phi[i] = rank_term(temper(q[i], inv_qt) * scale, beta, seed, position, ids[i]);
++        top = fmaxf(top, log_phi[i]);
++    }
++    float sum = 0.0f;
++    for (int i = 0; i < k; ++i) sum += log_phi[i] > k_unranked ? expf(log_phi[i] - top) : 0.0f;
++    const float norm = sum > 0.0f ? top + logf(sum) : 0.0f;
++    for (int i = 0; i < k; ++i) {
++        if (log_phi[i] > k_unranked) log_phi[i] -= norm;
++    }
++}
++
++}  // namespace seppia::kernels::head::ze
+--- a/src/models/common/dflash2.cpp
++++ b/src/models/common/dflash2.cpp
+@@ -1698,6 +1698,11 @@
+         CUDA_CHECK(cudaMallocHost(&hftrace::g_side_host, sizeof(hftrace::Side)));
+         CUDA_CHECK(cudaMemset(hftrace::g_side_dev, 0, sizeof(hftrace::Side)));
+     }
++    if (hfze::switches().dist && hftrace::g_dist_dev == nullptr && supports_tree_mode()) {
++        CUDA_CHECK(cudaMalloc(&hftrace::g_dist_dev, sizeof(hftrace::Dist)));
++        CUDA_CHECK(cudaMallocHost(&hftrace::g_dist_host, sizeof(hftrace::Dist)));
++        CUDA_CHECK(cudaMemset(hftrace::g_dist_dev, 0, sizeof(hftrace::Dist)));
++    }
+     const std::size_t stage_bytes = static_cast<std::size_t>(cfg_.block_size) *
+                                     static_cast<std::size_t>(cfg_.num_taps()) *
+                                     static_cast<std::size_t>(cfg_.hidden_size) *
+--- a/src/models/common/dflash2_kernels.cu
++++ b/src/models/common/dflash2_kernels.cu
+@@ -13,6 +13,7 @@
+ #include "kernels/common/topk.cuh"
+ #include "kernels/dense/weight_tile.cuh"
+ #include "kernels/head/head_device.cuh"
++#include "kernels/head/ze.cuh"
+ 
+ #include <cuda_bf16.h>
+ #include <cuda_fp16.h>
+@@ -202,6 +203,24 @@
+     std::fprintf(stderr,"CNT19 %d %d %d %d %d\n",c[0],c[1],c[2],c[3],c[4]);
+     std::fprintf(stderr,"CNT22 %d %d %d %d\n",d[0],d[1],d[2],d[3]);
+ }
++// Per-round input of the second selector instantiation (HF_ZE_RANK, HF_WIDTH, HF_ROUND_DIST). seed and
++// position are the target sampler's own, so the draft sees the draws the verifier will use.
++struct ZeRound{unsigned long long seed,position;float beta,inv_qt;int rank,scorer_ze,width;seppia::hftrace::Dist* dist;};
++static __device__ ZeRound ze_round_dev;
++__global__ void set_ze_round_kernel(ZeRound r){ze_round_dev=r;}
++void set_ze_round(bool sampled,uint64_t seed,uint64_t position,float temperature,cudaStream_t stream){
++    const auto& sw=seppia::hfze::switches();
++    ZeRound r{};
++    if(sampled){
++        r.seed=seed;r.position=position;r.beta=sw.beta;
++        const float t=sw.qtemp>0.f?sw.qtemp:temperature;
++        r.inv_qt=t==1.f?1.f:1.f/fmaxf(t,1e-3f);
++        r.rank=sw.rank;r.scorer_ze=sw.scorer_ze;r.width=sw.width;
++        r.dist=seppia::hftrace::g_dist_dev;
++    }
++    set_ze_round_kernel<<<1,1,0,stream>>>(r);
++    CUDA_CHECK(cudaGetLastError());
++}
+ __device__ __forceinline__ float sum23(float a){
+ #pragma unroll
+     for(int off=16;off;off>>=1)a+=__shfl_down_sync(0xffffffffu,a,off);
+@@ -3245,8 +3264,33 @@
+     side->suffix_count = suffix_count;
+ }
+ 
+-// HF_ROUNDS only. SideT is empty in the default instantiation, which is then the kernel without it.
+-template <CodebookFmt Fmt, class... SideT>
++// log Phi of one candidate, on 16 lanes. Same as ze::ze_rank up to the order of the sums.
++__device__ __forceinline__ float ze_rank_lane(float q, float beta, float inv_qt, unsigned long long seed,
++                                              unsigned long long position, int32_t token) {
++    namespace ze = seppia::kernels::head::ze;
++    const auto sum16 = [](float a) {
++#pragma unroll
++        for (int off = 8; off > 0; off >>= 1) a += __shfl_xor_sync(0xFFFFu, a, off);
++        return a;
++    };
++    const float t = ze::temper(q, inv_qt);
++    const float mass = sum16(q);
++    const float tempered = sum16(t);
++    const float scale = inv_qt == 1.0f || !(tempered > 0.0f) ? 1.0f : mass / tempered;
++    const float term = ze::rank_term(t * scale, beta, seed, position, token);
++    float top = term;
++#pragma unroll
++    for (int off = 8; off > 0; off >>= 1) top = fmaxf(top, __shfl_xor_sync(0xFFFFu, top, off));
++    const float sum = sum16(term > ze::k_unranked ? expf(term - top) : 0.0f);
++    const float norm = sum > 0.0f ? top + logf(sum) : 0.0f;
++    return term > ze::k_unranked ? term - norm : term;
++}
++
++// Lab adds a fixed width, the candidate record and the Phi ranking. With raw scores for the width rule
++// the usual tree is built first and decides the width, then the tree is built again from Phi. Nodes that
++// both trees expand are scored once.
++// SideT is empty unless HF_ROUNDS is set. Without Lab and SideT this is the kernel without either.
++template <CodebookFmt Fmt, bool Lab, class... SideT>
+ __global__ void __launch_bounds__(512, 1)
+ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restrict__ unary_logits,
+                      const __nv_bfloat16* __restrict__ h_sel, const void* __restrict__ pred_data,
+@@ -3289,6 +3333,12 @@
+     const int suf_ml = params->suffix_hint.match_len;
+     const int suf_cnt = params->suffix_hint.count;
+     __shared__ int sm_pick24;
++    __shared__ float sm_cond[Lab ? k_slots : 1][16];
++    __shared__ int32_t sm_old_tok[Lab ? k_slots : 1];
++    __shared__ int8_t sm_old_dep[Lab ? k_slots : 1];
++    __shared__ int8_t sm_old_suf[Lab ? k_slots : 1];
++    __shared__ int8_t sm_old_slot[Lab ? k_slots : 1];
++    __shared__ int8_t sm_old_inj[Lab ? k_slots : 1];
+     const bool sizing24=(flags19&16)!=0;
+     int width19=phase24==2?4:sizing24?8:(flags19&1)?4:8;
+     const bool conditional19=flags19&6;
+@@ -3375,11 +3425,43 @@
+ 
+     const float inv_t = 1.0f / tree_temp;
+ 
+-    for (int step = 0; step < width19-1; ++step) {
++    const bool ze_on = Lab && sizing24 && ze_round_dev.rank != 0;
++    const int first_pass = ze_on && ze_round_dev.scorer_ze != 0 ? 1 : 0;
++    const int last_pass = ze_on ? 1 : 0;
++    int steps = width19 - 1;
++    // Pass 0 ranks by drafter mass, pass 1 by log Phi.
++    for (int pass = first_pass; pass <= last_pass; ++pass) {
++    if constexpr (Lab) {
++        if (pass == 1 && tid == 0) {
++            sm_raw_prob[0] = 0.0f;
++            sm_raw_nch[0] = 0;
++            sm_expand_u = 0;
++            for (int i = 0; i < k_nodes; ++i) {
++                sm_suf_slot[i] = -1;
++                sm_suf_inj[i] = 0;
++            }
++        }
++        __syncthreads();
++        if (pass == 1 && first_pass == 0 && sizeof...(side) == 0) steps = sm_pick24 - 1;
++    }
++    for (int step = 0; step < steps; ++step) {
+         const int u = sm_expand_u;
+         if (u >= 0) {
+             const int s = static_cast<int>(sm_raw_dep[u]);
+             const int32_t pred_tok = sm_raw_tok[u];
++            int old = -1;    // the same node in pass 0
++            if constexpr (Lab) {
++                if (pass == 1 && first_pass == 0) {
++                    for (int r = 0; r < k_slots; ++r) {
++                        if (sm_old_dep[r] == s && sm_old_tok[r] == pred_tok &&
++                            sm_old_suf[r] == sm_raw_on_suf[u]) {
++                            old = r;
++                        }
++                    }
++                }
++            }
++            bool on_suf;
++            if (old < 0) {
+             const std::size_t h_off = static_cast<std::size_t>(s) * static_cast<std::size_t>(rank);
+             load_pred_h_to_smem<Fmt>(pred_data, pred_scales, h_sel, pred_tok, h_off, rank, tid, sm_ph);
+             __syncthreads();
+@@ -3397,7 +3479,7 @@
+             }
+             __syncthreads();
+ 
+-            const bool on_suf = (sm_raw_on_suf[u] != 0) && (suf_ml >= 6) && (s < suf_cnt);
++            on_suf = (sm_raw_on_suf[u] != 0) && (suf_ml >= 6) && (s < suf_cnt);
+             if (on_suf && tid == 0) {
+                 const int32_t st = params->suffix_hint.tokens[s];
+                 const std::size_t c_base =
+@@ -3426,10 +3508,20 @@
+                     sm_suf_inj[u] = 1;
+                 }
+             }
++            } else {
++                on_suf = (sm_raw_on_suf[u] != 0) && (suf_ml >= 6) && (s < suf_cnt);
++                if (tid == 0) {
++                    sm_suf_slot[u] = sm_old_slot[old];
++                    sm_suf_inj[u] = sm_old_inj[old];
++                }
++            }
+             __syncthreads();
+ 
+             if (tid < 16) {
+                 const bool valid_k = tid < top_k;
++                float prob = 0.0f;
++                float cond = 0.0f;    // probability given the node, before the path and the depth decay
++                if (old < 0) {
+                 const float sc = valid_k ? sm_scores[tid] : -INFINITY;
+                 float mx = sc;
+ #pragma unroll
+@@ -3442,11 +3534,13 @@
+                 for (int off = 8; off > 0; off >>= 1) {
+                     sum_e += __shfl_xor_sync(0xFFFFu, sum_e, off);
+                 }
+-                float prob = e * ((sm_raw_prob[u] * depth_decay) / fmaxf(sum_e, 1e-30f));
++                if constexpr (Lab) cond = e / fmaxf(sum_e, 1e-30f);
++                prob = e * ((sm_raw_prob[u] * depth_decay) / fmaxf(sum_e, 1e-30f));
+                 if (on_suf && sm_suf_inj[u] != 0 && tid == static_cast<int>(sm_suf_slot[u])) {
+                     const float p_cond =
+                         (u == 0) ? fminf(0.50f, 0.08f * static_cast<float>(suf_ml - 4)) : 0.80f;
+                     prob = sm_raw_prob[u] * p_cond;
++                    if constexpr (Lab) cond = p_cond;
+                 }
+                 if(conditional19 && s<4 && !on_suf && top_k==16){
+                     float v=unary_logits[s*16+tid],vm=v;
+@@ -3483,8 +3577,22 @@
+                     float r=__expf(y),den=r;
+                     for(int off=8;off;off>>=1)den+=__shfl_xor_sync(0xffffu,den,off);
+                     prob=r*sm_raw_prob[u]*depth_decay/(1.f+den);
++                    if constexpr (Lab) cond = r / (1.0f + den);
+                     if(!tid){++counts19[0];++depth22[s];}
+                 }
++                }
++                if constexpr (Lab) {
++                    if (old >= 0) cond = sm_cond[old][tid];
++                    if (pass == first_pass) sm_cond[u][tid] = cond;
++                    if (pass == 1) {
++                        const bool injected = on_suf && sm_suf_inj[u] != 0 && tid == sm_suf_slot[u];
++                        const int32_t token = injected ? params->suffix_hint.tokens[s]
++                                                       : cand_ids[s * top_k + (valid_k ? tid : 0)];
++                        prob = sm_raw_prob[u] + ze_rank_lane(valid_k ? cond : 0.0f, ze_round_dev.beta,
++                                                             ze_round_dev.inv_qt, ze_round_dev.seed,
++                                                             ze_round_dev.position + s, token);
++                    }
++                }
+                 sm_cand_prob[u][tid] = prob;
+                 sm_cand_used[u][tid] = valid_k ? uint8_t{0} : uint8_t{1};
+             }
+@@ -3498,7 +3606,7 @@
+             float p = (ui <= step && sm_raw_dep[ui] < k_slots && sm_raw_nch[ui] < max_width &&
+                        sm_cand_used[ui][k] == 0)
+                           ? sm_cand_prob[ui][k]
+-                          : -1.0f;
++                          : (pass == 1 ? -INFINITY : -1.0f);
+             int idx = tid;
+ #pragma unroll
+             for (int off = 16; off > 0; off >>= 1) {
+@@ -3549,6 +3657,39 @@
+         }
+         __syncthreads();
+     }
++    if constexpr (Lab) {
++        if (pass == first_pass && tid == 0 && sizing24) {
++            // The width rule, on masses or on Phi path scores.
++            float small = 1.0f, extra = 0.0f;
++            for (int r = 1; r < k_nodes; ++r) {
++                (r <= 3 ? small : extra) += pass == 1 ? expf(sm_raw_prob[r]) : sm_raw_prob[r];
++            }
++            sm_pick24 = ze_round_dev.width != 0 ? ze_round_dev.width : extra > .19f * small ? 8 : 4;
++            for (int r = 0; r < k_slots; ++r) {
++                const bool expanded = sm_raw_dep[r] < k_slots;
++                sm_old_tok[r] = sm_raw_tok[r];
++                sm_old_dep[r] = expanded ? sm_raw_dep[r] : int8_t{-1};
++                sm_old_suf[r] = sm_raw_on_suf[r];
++                sm_old_slot[r] = sm_suf_slot[r];
++                sm_old_inj[r] = sm_suf_inj[r];
++                if (hftrace::Dist* const d = ze_round_dev.dist; d != nullptr) {
++                    d->token[r] = sm_raw_tok[r];
++                    d->parent[r] = sm_raw_par[r];
++                    d->depth[r] = sm_raw_dep[r];
++                    d->expanded[r] = expanded;
++                    for (int c = 0; c < top_k && expanded; ++c) {
++                        const int dep = sm_raw_dep[r];
++                        d->cand[r * 16 + c] = sm_suf_inj[r] != 0 && c == sm_suf_slot[r]
++                                                  ? params->suffix_hint.tokens[dep]
++                                                  : cand_ids[dep * top_k + c];
++                        d->q[r * 16 + c] = sm_cond[r][c];
++                    }
++                }
++            }
++        }
++        __syncthreads();
++    }
++    }
+ 
+     if constexpr (sizeof...(side) > 0) {
+         (record_side_list(side, cand_ids, tid, top_k), ...);
+@@ -3562,7 +3703,7 @@
+             (record_side_head(side, width19, suf_ml, suf_cnt), ...);
+         }
+     }
+-    if(!tid && sizing24){
++    if(!Lab && !tid && sizing24){
+         float small=1.f,extra=0.f;
+         for(int r=1;r<=3;r++)small+=sm_raw_prob[r];
+         for(int r=4;r<8;r++)extra+=sm_raw_prob[r];
+@@ -4260,15 +4401,20 @@
+         const void* ps = (k_fmt == CodebookFmt::bf16) ? nullptr : pred_codebook.scales;
+         const void* ss = (k_fmt == CodebookFmt::bf16) ? nullptr : succ_codebook.scales;
+ 
+-        if (hftrace::g_side_dev != nullptr) {
+-            selector_tree_kernel<k_fmt, hftrace::Side><<<1, 512, 0, stream>>>(
++        const auto run = [&](auto lab) {
++            constexpr bool k_lab = decltype(lab)::value;
++            if (hftrace::g_side_dev != nullptr) {
++                selector_tree_kernel<k_fmt, k_lab, hftrace::Side><<<1, 512, 0, stream>>>(
++                    cand_ids, unary_logits, h_sel, pred_codebook.data, ps, succ_codebook.data, ss,
++                    params_dev, top_k, rank, post_softcap, hftrace::g_side_dev);
++                return;
++            }
++            selector_tree_kernel<k_fmt, k_lab><<<1, 512, 0, stream>>>(
+                 cand_ids, unary_logits, h_sel, pred_codebook.data, ps, succ_codebook.data, ss,
+-                params_dev, top_k, rank, post_softcap, hftrace::g_side_dev);
+-            return;
+-        }
+-        selector_tree_kernel<k_fmt><<<1, 512, 0, stream>>>(
+-            cand_ids, unary_logits, h_sel, pred_codebook.data, ps, succ_codebook.data, ss,
+-            params_dev, top_k, rank, post_softcap);
++                params_dev, top_k, rank, post_softcap);
++        };
++        if (hfze::switches().needs_selector_variant()) run(std::true_type{});
++        else run(std::false_type{});
+     };
+     if (pred_codebook.format == weights::DenseFormat::int4) {
+         SEPPIA_CHECK(pred_codebook.scales != nullptr && succ_codebook.scales != nullptr &&
+--- a/src/models/qwen4/spec.cpp
++++ b/src/models/qwen4/spec.cpp
+@@ -1,13 +1,17 @@
+ #include <cstdio>
+ #include <cuda_runtime.h>
++#include <cstdint>
+ extern int start24(const void*,int,cudaStream_t);extern void done24(int,const int*);extern void mark24(cudaStream_t);
+ extern void policy19(int,cudaStream_t);extern void stats19();
+ extern int widthpin24();extern bool ple_prev_early24;
++extern void set_ze_round(bool,uint64_t,uint64_t,float,cudaStream_t);
+ #include "models/qwen4/internal.h"
+ 
+ #include "core/cuda_check.h"
+ #include "core/check.h"
++#include "core/hfze.h"
+ #include "core/hftrace.h"
++#include "kernels/head/race.h"
+ #include "models/common/spec_helpers.h"
+ #include "models/qwen4/kernels.h"
+ 
+@@ -25,6 +29,10 @@
+     return {st.host_bitmask_pinned, st.dev_bitmask, st.bitmask_words, st.bitmask_stride_words};
+ }
+ 
++// HF_SAMPLER=race: rng.counter is the number of output tokens before the one being sampled. The decode
++// loops set it. A token that is refused or sampled again uses the same position again.
++bool race_law() noexcept { return hfze::switches().race; }
++
+ int32_t sample_token_host(State& st, int vocab_size, Stream stream, const nn::Sampler& sampler,
+                           kernels::head::SamplerRng& rng, const kernels::head::Workspace& hws,
+                           const float* logits_dev, const LogitModifier& modifier,
+@@ -38,6 +46,9 @@
+             nn::Ctx::over(st.decode_scratch.data(), st.decode_scratch.capacity_bytes(), stream);
+         if (sampler.params.temperature <= 0.0f) {
+             sampler.argmax(c, {masked, 1, vocab_size}, st.dev_argmax, vocab_size, hws);
++        } else if (race_law()) {
++            kernels::head::race_sample(masked, 1, vocab_size, vocab_size, sampler.params, rng.seed,
++                                       rng.counter, st.dev_argmax, hws, stream);
+         } else {
+             sampler.sample(c, {masked, 1, vocab_size}, rng, st.dev_argmax, vocab_size, hws);
+         }
+@@ -120,6 +131,18 @@
+     int cur_ = 0;
+ };
+ 
++// Tokens for `rows` top-k rows. The CDF law advances rng, the race law reads the position from it.
++void sample_topk_rows(const int32_t* ids, const float* vals, int rows,
++                      const kernels::head::SamplingParams& params, kernels::head::SamplerRng& rng,
++                      int32_t* out, Stream stream) {
++    if (race_law()) {
++        kernels::head::race_topk(ids, vals, rows, params.top_k, params, rng.seed, rng.counter, out,
++                                 stream);
++    } else {
++        kernels::head::sample_topk(ids, vals, rows, params.top_k, params, rng, out, stream);
++    }
++}
++
+ }
+ 
+ void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
+@@ -256,9 +279,8 @@
+                                           ws.bytes, cfg_.facts, cfg_.profile.precision.paths,
+                                           stream_.get());
+             kernels::head::SamplerRng batch_rng{rng.seed, rng_start};
+-            kernels::head::sample_topk(ids_t.data, vals_t.data, m, sampler.params.top_k,
+-                                       sampler.params, batch_rng, state_->dev_argmax,
+-                                       stream_.get());
++            sample_topk_rows(ids_t.data, vals_t.data, m, sampler.params, batch_rng,
++                             state_->dev_argmax, stream_.get());
+         } else {
+             for (int off = 0; off < m; off += k_max_decode_m) {
+                 const int slice_m = std::min(k_max_decode_m, m - off);
+@@ -294,18 +316,18 @@
+                                                   state_->dev_topk_ids, state_->dev_topk_vals,
+                                                   ws.data, ws.bytes, cfg_.facts,
+                                                   cfg_.profile.precision.paths, stream_.get());
+-                    kernels::head::sample_topk(state_->dev_topk_ids, state_->dev_topk_vals, slice_m,
+-                                               sampler.params.top_k, sampler.params, slice_rng,
+-                                               state_->dev_argmax + off, stream_.get());
++                    sample_topk_rows(state_->dev_topk_ids, state_->dev_topk_vals, slice_m,
++                                     sampler.params, slice_rng, state_->dev_argmax + off,
++                                     stream_.get());
+                 } else {
+                     kernels::head::pruned::topk(h_slice.data, slice_m, sampler.params.top_k,
+                                                 state_->pruned_unembed.weights,
+                                                 state_->pruned_unembed.index, state_->dev_topk_ids,
+                                                 state_->dev_topk_vals, state_->pruned_unembed.ws,
+                                                 stream_.get(), nullptr, false);
+-                    kernels::head::sample_topk(state_->dev_topk_ids, state_->dev_topk_vals, slice_m,
+-                                               sampler.params.top_k, sampler.params, slice_rng,
+-                                               state_->dev_argmax + off, stream_.get());
++                    sample_topk_rows(state_->dev_topk_ids, state_->dev_topk_vals, slice_m,
++                                     sampler.params, slice_rng, state_->dev_argmax + off,
++                                     stream_.get());
+                 }
+             }
+         }
+@@ -353,6 +375,11 @@
+             if (is_greedy) {
+                 sampler.argmax(lm_ctx, {slice_logits, slice_m, model_.vocab_size},
+                                state_->dev_argmax, model_.vocab_size, hws);
++            } else if (race_law()) {
++                kernels::head::race_sample(slice_logits, slice_m, model_.vocab_size,
++                                           model_.vocab_size, sampler.params, slice_rng.seed,
++                                           slice_rng.counter, state_->dev_argmax, hws,
++                                           stream_.get());
+             } else {
+                 for (int j = 0; j < slice_m; ++j) {
+                     sampler.sample(
+@@ -421,6 +448,7 @@
+         if (static_cast<std::size_t>(gen_idx) < sampling.forced.size()) {
+             return sampling.forced[static_cast<std::size_t>(gen_idx)];
+         }
++        if (race_law()) rng.counter = static_cast<uint64_t>(gen_idx);
+         return sample_token_host(*state_, model_.vocab_size, stream_.get(), sampler, rng, hws,
+                                  logits_dev, modifier, constraint);
+     };
+@@ -488,9 +516,9 @@
+             } else {
+                 (void)run_decode_impl(1, true, false, HeadMode::pruned_topk,
+                                       sampler.params.top_k);
+-                kernels::head::sample_topk(state_->dev_topk_ids, state_->dev_topk_vals, 1,
+-                                           sampler.params.top_k, sampler.params, rng,
+-                                           state_->dev_argmax, stream_.get());
++                if (race_law()) rng.counter = static_cast<uint64_t>(step + 1);
++                sample_topk_rows(state_->dev_topk_ids, state_->dev_topk_vals, 1, sampler.params, rng,
++                                 state_->dev_argmax, stream_.get());
+             }
+             state_->token_history.push_back(tok);
+             state_->cur_pos = pos + 1;
+@@ -579,8 +607,19 @@
+     const bool cond19=1 && sampled19;
+     int width19=(adaptive19 || (0 && sampled19) || 0)?4:8;
+     int small19=0,large19=0;
++    const bool race = sampled19 && race_law();
++    // The race law keys its draws by output position, which is the number of tokens generated so far.
++    // Rejected drafts, shortened rounds and refused tokens therefore need no correction.
++    const auto sync_race_position = [&]() noexcept {
++        if (race) rng.counter = static_cast<uint64_t>(stats.generated_tokens);
++    };
++    const bool lab_selector = hfze::switches().needs_selector_variant();
+     auto next_draft_seed = [&]() {
+         policy19((width19==4?1:0)+(cond19?2:0),stream_.get());
++        sync_race_position();
++        if (lab_selector) {
++            set_ze_round(sampled19,rng.seed,rng.counter,sampler.params.temperature,stream_.get());
++        }
+         return draft_seed++;
+     };
+     const uint16_t* const taps_dev =
+@@ -654,7 +693,7 @@
+     RoundMarks* const marks = rl != nullptr ? RoundMarks::get() : nullptr;
+     if (rl != nullptr) {
+         rl->open(hftrace::g_request, rng.seed, sampler.params.temperature, sampler.params.top_k,
+-                 sampler.params.top_p, sampler.params.min_p, anchor);
++                 sampler.params.top_p, sampler.params.min_p, anchor, hfze::switches());
+     }
+     if (marks != nullptr) {
+         marks->open();
+@@ -701,6 +740,7 @@
+         const int rem_ctx = state_->max_ctx - pos;
+         const int rem_gen = max_new_tokens - stats.generated_tokens;
+         const int round_pos = pos;
++        sync_race_position();
+         if constexpr (k_log) rl->begin(round_pos, rng.counter);
+         const bool constrain_round = (constraint != nullptr && constraint->is_active());
+         const bool use_fast_greedy = !constrain_round && supports_fast_greedy;
+@@ -811,10 +851,21 @@
+                 if constexpr (k_log) {
+                     if (marks != nullptr) marks->mark(RoundMarks::verify_end, stream_.get());
+                 }
+-                kernels::head::verify_accept_tree_topk(
+-                    state_->dev_topk_ids, state_->dev_topk_vals, sampler.params.top_k,
+-                    tree_spec_dev, sampler.params, rng.seed, rng.counter, state_->dev_accept,
+-                    state_->dev_tree_commit, emitted_dev, stream_.get());
++                const auto accept_tree = race ? kernels::head::race_accept_tree_topk
++                                              : kernels::head::verify_accept_tree_topk;
++                accept_tree(state_->dev_topk_ids, state_->dev_topk_vals, sampler.params.top_k,
++                            tree_spec_dev, sampler.params, rng.seed, rng.counter, state_->dev_accept,
++                            state_->dev_tree_commit, emitted_dev, stream_.get());
++                if constexpr (k_log) {
++                    if (hftrace::g_dist_dev != nullptr) {
++                        kernels::head::record_root(state_->dev_topk_ids, state_->dev_topk_vals,
++                                                   sampler.params.top_k, sampler.params,
++                                                   hftrace::g_dist_dev, stream_.get());
++                        CUDA_CHECK(cudaMemcpyAsync(hftrace::g_dist_host, hftrace::g_dist_dev,
++                                                   sizeof(hftrace::Dist), cudaMemcpyDeviceToHost,
++                                                   stream_.get()));
++                    }
++                }
+             }
+ 
+             if constexpr (k_log) {
+@@ -890,9 +941,8 @@
+                     } else {
+                         (void)run_decode_impl(1, true, false, HeadMode::pruned_topk,
+                                               sampler.params.top_k);
+-                        kernels::head::sample_topk(state_->dev_topk_ids, state_->dev_topk_vals, 1,
+-                                                   sampler.params.top_k, sampler.params, rng,
+-                                                   state_->dev_argmax, stream_.get());
++                        sample_topk_rows(state_->dev_topk_ids, state_->dev_topk_vals, 1,
++                                         sampler.params, rng, state_->dev_argmax, stream_.get());
+                     }
+                     state_->token_history.push_back(anchor);
+                     state_->cur_pos = round_pos + 1;
+@@ -977,9 +1027,16 @@
+                                                     state_->dev_accept, stream_.get());
+             } else if (use_fast_topk) {
+                 (void)run_decode_impl(m, true, true, HeadMode::pruned_topk, sampler.params.top_k);
+-                kernels::head::verify_accept_topk(state_->dev_topk_ids, state_->dev_topk_vals, m,
+-                                                  sampler.params.top_k, clipped, sampler.params,
+-                                                  rng, state_->dev_accept, stream_.get());
++                if (race) {
++                    kernels::head::race_accept_topk(
++                        state_->dev_topk_ids, state_->dev_topk_vals, m, sampler.params.top_k,
++                        clipped.tokens_dev, sampler.params, rng.seed, rng.counter,
++                        state_->dev_accept, stream_.get());
++                } else {
++                    kernels::head::verify_accept_topk(
++                        state_->dev_topk_ids, state_->dev_topk_vals, m, sampler.params.top_k,
++                        clipped, sampler.params, rng, state_->dev_accept, stream_.get());
++                }
+             } else {
+                 const float* logits = run_decode_impl(m, true, true);
+                 logits = modifier.apply(logits, state_->dev_logits, state_->dev_tokens + 1, m,
+@@ -994,8 +1051,16 @@
+                 }
+                 nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
+                                           state_->decode_scratch.capacity_bytes(), stream_.get());
+-                sampler.verify(c, {logits, m, model_.vocab_size}, clipped, rng, state_->dev_accept,
+-                               model_.vocab_size, vsc, hws);
++                if (race) {
++                    kernels::head::race_sample(logits, m, model_.vocab_size, model_.vocab_size,
++                                               sampler.params, rng.seed, rng.counter,
++                                               state_->dev_argmax, hws, stream_.get());
++                    kernels::head::verify_accept_greedy(state_->dev_argmax, m, clipped,
++                                                        state_->dev_accept, stream_.get());
++                } else {
++                    sampler.verify(c, {logits, m, model_.vocab_size}, clipped, rng,
++                                   state_->dev_accept, model_.vocab_size, vsc, hws);
++                }
+             }
+             CUDA_CHECK(cudaMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
+                                        sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
+@@ -1014,6 +1079,9 @@
+             rl->accept(accepted, next_tok);
+             if (is_tree && hftrace::g_side_host != nullptr) {
+                 rl->tree(*hftrace::g_side_host, !use_fast_greedy);
++                if (hftrace::g_dist_host != nullptr && !use_fast_greedy) {
++                    rl->dist(*hftrace::g_dist_host, hftrace::g_side_host->emitted[0]);
++                }
+             }
+         }
+ 
+--- a/tests/cpu/hftrace.cpp
++++ b/tests/cpu/hftrace.cpp
+@@ -3,7 +3,11 @@
+ 
+ #include <nlohmann/json.hpp>
+ 
++#include <map>
++#include <memory>
++#include <stdexcept>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ using namespace seppia;
+@@ -177,6 +181,86 @@
+     SEPPIA_TEST_CHECK(parse_line(log.line("y", false), "HFROUNDS")["n"] == 0);
+ }
+ 
++hfze::Switches switches(const std::map<std::string, std::string>& env) {
++    return hfze::parse([&](const char* name) {
++        const auto it = env.find(name);
++        return it == env.end() ? std::string_view{} : std::string_view(it->second);
++    });
++}
++
++void test_switches() {
++    const hfze::Switches off = switches({});
++    SEPPIA_TEST_CHECK(!off.race && !off.rank && !off.dist && off.width == 0 && !off.scorer_ze);
++    SEPPIA_TEST_CHECK(!off.needs_selector_variant() && off.beta == 0.25f && off.qtemp == 0.0f);
++    SEPPIA_TEST_CHECK(!switches({{"HF_SAMPLER", "race"}}).needs_selector_variant());
++    SEPPIA_TEST_CHECK(!switches({{"HF_SAMPLER", "cdf"}, {"HF_ZE_RANK", "0"}}).race);
++    const hfze::Switches on = switches({{"HF_SAMPLER", "race"}, {"HF_ZE_RANK", "1"},
++                                        {"HF_ZE_BETA", "0.5"}, {"HF_ZE_QTEMP", "none"},
++                                        {"HF_ZE_SCORER", "ze"}, {"HF_WIDTH", "8"}, {"HF_ROUND_DIST", "1"}});
++    SEPPIA_TEST_CHECK(on.race && on.rank && on.beta == 0.5f && on.qtemp == 1.0f && on.scorer_ze);
++    SEPPIA_TEST_CHECK(on.width == 8 && on.dist && on.needs_selector_variant());
++    SEPPIA_TEST_CHECK(switches({{"HF_ZE_QTEMP", "request"}}).qtemp == 0.0f);
++    SEPPIA_TEST_CHECK(switches({{"HF_ZE_QTEMP", "1.25"}}).qtemp == 1.25f);
++    SEPPIA_TEST_CHECK(switches({{"HF_WIDTH", "4"}}).needs_selector_variant());
++    const std::map<std::string, std::string> bad[] = {
++        {{"HF_SAMPLER", "gumbel"}},  {{"HF_ZE_RANK", "1"}},      {{"HF_ZE_RANK", "yes"}},
++        {{"HF_ZE_BETA", "0"}},       {{"HF_ZE_BETA", "0.25x"}},  {{"HF_ZE_BETA", "nan"}},
++        {{"HF_ZE_QTEMP", "-1"}},     {{"HF_WIDTH", "6"}},        {{"HF_WIDTH", "44"}},
++        {{"HF_ROUND_DIST", "2"}},    {{"HF_ZE_SCORER", "ze"}},   {{"HF_ZE_SCORER", "new"}},
++    };
++    for (const auto& env : bad) {
++        bool refused = false;
++        try {
++            (void)switches(env);
++        } catch (const std::runtime_error& e) {
++            refused = std::string(e.what()).find(env.begin()->first) != std::string::npos;
++        }
++        SEPPIA_TEST_CHECK(refused);
++    }
++}
++
++void test_race_log() {
++    const hfze::Switches law = switches({{"HF_SAMPLER", "race"}, {"HF_ZE_RANK", "1"}, {"HF_ROUND_DIST", "1"}});
++    hftrace::RoundLog log(4);
++    log.open(3, 17, 0.8f, 20, 0.95f, 0.0f, 100, law);
++    auto d = std::make_unique<hftrace::Dist>();
++    d->top_k = 3;
++    for (int i = 0; i < 3; ++i) {
++        d->id[i] = 50 + i;
++        d->logit[i] = 21.375f - static_cast<float>(i) / 3.0f;
++        d->prob[i] = i == 2 ? 0.0f : 0.5f;
++    }
++    d->expanded[0] = d->expanded[1] = 1;
++    d->parent[0] = -1;
++    d->depth[1] = 1;
++    d->token[1] = 50;
++    for (int i = 0; i < 32; ++i) {
++        d->cand[i] = i;
++        d->q[i] = 1.0f / static_cast<float>(3 + i);
++    }
++    const hftrace::Side s = make_side();
++    for (int i = 0; i < 2; ++i) {
++        log.begin(50 + i, 1 + static_cast<uint64_t>(i));
++        log.shape(hftrace::Kind::tree, 4, 3);
++        log.accept(0, 51);
++        log.tree(s, true);
++        log.dist(*d, 51);
++        log.outcome(1, i == 1);
++    }
++    log.close();
++    const Json j = parse_line(log.line("r", false), "HFROUNDS");
++    SEPPIA_TEST_CHECK(j["sampler"] == "race" && j["ze_rank"] == 1 && j["ze_scorer"] == "raw");
++    SEPPIA_TEST_CHECK(j["ze_beta"] == 0.25 && j["u"].empty() && j["width"] == 0 && j["dist_dropped"] == 0);
++    SEPPIA_TEST_CHECK(log.dist_size() == 2);
++    const Json e = parse_line(log.dist_line(1), "HFDIST");
++    SEPPIA_TEST_CHECK(e["round"] == 1 && e["ctr"] == 2 && e["seed"] == 17 && e["token"] == 51);
++    SEPPIA_TEST_CHECK(e["id"] == Json({50, 51, 52}) && e["node_tok"].size() == 2);
++    SEPPIA_TEST_CHECK(e["cand"].size() == 32 && e["q"].size() == 32);
++    SEPPIA_TEST_CHECK(e["temperature"].get<float>() == 0.8f);
++    for (int i = 0; i < 3; ++i) SEPPIA_TEST_CHECK(e["logit"][i].get<float>() == d->logit[i]);
++    for (int i = 0; i < 32; ++i) SEPPIA_TEST_CHECK(e["q"][i].get<float>() == d->q[i]);
++}
++
+ void test_request() {
+     hftrace::ReqTrace t{};
+     t.recv = 5'000'000'000;
+@@ -206,6 +290,8 @@
+         test_fast_path();
+         test_draws();
+         test_rounds();
++        test_switches();
++        test_race_log();
+         test_request();
+         test_off_by_default();
+     });
+--- /dev/null
++++ b/tests/cpu/ze.cpp
+@@ -0,0 +1,860 @@
++// CPU reference for the race sampler and the Zero Entropy draft ranking. It runs the functions the
++// kernels compile (kernels/head/ze.cuh). Synthetic models only.
++#include "kernels/head/ze.cuh"
++#include "test_support.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <functional>
++#include <iterator>
++#include <map>
++#include <numeric>
++#include <set>
++#include <string>
++#include <vector>
++
++using namespace seppia;
++namespace ze = seppia::kernels::head::ze;
++
++namespace {
++
++constexpr int k_top = 20;       // top-k of the production profile
++constexpr int k_list = 16;      // drafter candidates
++constexpr int k_nodes = 8;
++constexpr int k_children = 4;   // tree_max_width
++
++// Deterministic noise that shares nothing with the sampler's keys.
++struct Noise {
++    uint64_t s;
++    explicit Noise(uint64_t seed) : s(ze::mix(seed ^ 0x1234567890ABCDEFULL)) {}
++    uint64_t bits() { return s = ze::mix(s + 0x632BE59BD9B4E019ULL); }
++    double unit() { return (static_cast<double>(bits() >> 11) + 0.5) * 0x1p-53; }
++    double normal() { return std::sqrt(-2 * std::log(unit())) * std::cos(6.283185307179586 * unit()); }
++    int below(int n) { return static_cast<int>(bits() % static_cast<uint64_t>(n)); }
++};
++
++// ---- Logarithm and exponential variate ----
++
++void test_exponential() {
++    double worst_log = 0, worst_exp = 0;
++    Noise n(1);
++    for (int i = 0; i < 400000; ++i) {
++        const float x = static_cast<float>(std::exp((n.unit() - 0.6) * 70));
++        const double want = std::log(static_cast<double>(x));
++        if (want != 0) worst_log = std::max(worst_log, std::fabs((ze::log_pos(x) - want) / want));
++        const uint64_t bits = i % 3 ? n.bits() : n.bits() >> n.below(64);
++        const int z = std::min(ze::leading_zeros(bits), 40);
++        const double v = (static_cast<double>(bits >> (40 - z)) + (z == 40 ? 0.5 : 0.0)) *
++                         std::ldexp(1.0, -24 - z);
++        const double e = -std::log1p(-v);
++        worst_exp = std::max(worst_exp, std::fabs((ze::exponential(bits) - e) / e));
++    }
++    std::printf("  log: worst relative error %.2e   exponential: %.2e\n", worst_log, worst_exp);
++    SEPPIA_TEST_CHECK(worst_log < 3e-7 && worst_exp < 3e-7);
++    SEPPIA_TEST_CHECK(ze::exponential(0) > 0.0f && ze::exponential(0) < 1e-19f);
++    SEPPIA_TEST_CHECK(ze::exponential(~0ULL) > 16.6f && ze::exponential(~0ULL) < 16.7f);
++
++    // Kolmogorov-Smirnov against Exp(1), over tokens and over positions. 1.95 is the 0.1% point.
++    for (int mode = 0; mode < 2; ++mode) {
++        std::vector<double> u(200000);
++        for (std::size_t i = 0; i < u.size(); ++i) {
++            const auto t = static_cast<int32_t>(i);
++            u[i] = -std::expm1(-static_cast<double>(mode ? ze::exponential(7, i, 11)
++                                                         : ze::exponential(7, 11, t)));
++        }
++        std::sort(u.begin(), u.end());
++        double d = 0;
++        const double m = static_cast<double>(u.size());
++        for (std::size_t i = 0; i < u.size(); ++i) {
++            const double at = static_cast<double>(i);
++            d = std::max({d, (at + 1) / m - u[i], u[i] - at / m});
++        }
++        std::printf("  Exp(1) over %s: KS sqrt(n) D = %.3f\n", mode ? "positions" : "tokens",
++                    d * std::sqrt(m));
++        SEPPIA_TEST_CHECK(d * std::sqrt(m) < 1.95);
++    }
++}
++
++// Values the l0 test and tools/roundlog.py must reproduce bit for bit.
++void test_vectors() {
++    SEPPIA_TEST_CHECK(ze::draw_bits(17, 3, 248000) == 0x0ULL + ze::mix(
++        ze::mix(17ULL ^ (3ULL * 0xD1B54A32D192ED03ULL)) ^ ((ze::k_salt << 32) | 248000ULL)));
++    for (const auto& [seed, pos, tok] : {std::array<int, 3>{17, 0, 0}, {17, 3, 248000}, {123456789, 1000, 42}}) {
++        const float e = ze::exponential(static_cast<uint64_t>(seed), static_cast<uint64_t>(pos), tok);
++        const float s = ze::race_score(21.375f, 1.25f, static_cast<uint64_t>(seed),
++                                       static_cast<uint64_t>(pos), tok);
++        std::printf("  vector %d %d %d: E 0x%08x score 0x%08x\n", seed, pos, tok,
++                    static_cast<unsigned>(ze::to_bits(e)), static_cast<unsigned>(ze::to_bits(s)));
++    }
++}
++
++// ---- Synthetic target ----
++
++struct Row {
++    std::array<int32_t, k_top> ids{};
++    std::array<float, k_top> vals{};
++    std::array<float, k_top> probs{};
++};
++
++struct Law {
++    float temperature = 0.8f, top_p = 0.95f, min_p = 0.0f;
++};
++
++struct Model {
++    uint64_t key = 0;
++    int vocab = 0;
++    int support = 40;    // tokens with a finite logit
++    int32_t eos = 5;
++    Law law{};
++
++    // Unsorted logits after a prefix. mask: tokens divisible by three are forbidden.
++    std::vector<std::pair<float, int32_t>> logits(uint64_t prefix, bool mask) const {
++        Noise n(prefix ^ key);
++        std::map<int32_t, float> row;
++        const double sharp = 1 + 5 * n.unit();
++        for (int i = 0; i < support; ++i) {
++            row[n.below(vocab)] = static_cast<float>(18 + sharp * n.normal());
++        }
++        if (n.unit() < 0.05) row[eos] = 24.0f;
++        std::vector<std::pair<float, int32_t>> v;
++        for (const auto& [id, x] : row) {
++            if (!mask || id % 3 != 0) v.emplace_back(x, id);
++        }
++        if (v.empty()) v.emplace_back(1.0f, 1);
++        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
++            return a.first > b.first || (a.first == b.first && a.second < b.second);
++        });
++        return v;
++    }
++    Row row(uint64_t prefix, bool mask = false) const {
++        const auto v = logits(prefix, mask);
++        Row r;
++        for (int i = 0; i < k_top; ++i) {
++            const bool have = i < static_cast<int>(v.size());
++            r.ids[static_cast<std::size_t>(i)] = have ? v[static_cast<std::size_t>(i)].second : vocab + i;
++            r.vals[static_cast<std::size_t>(i)] =
++                have ? v[static_cast<std::size_t>(i)].first : ze::k_neg_inf;
++        }
++        ze::sorted_topk_probs(r.vals.data(), k_top, law.temperature, law.top_p, law.min_p,
++                              r.probs.data());
++        return r;
++    }
++    int32_t pick(uint64_t prefix, uint64_t seed, uint64_t position, bool mask = false) const {
++        const Row r = row(prefix, mask);
++        return ze::ze_pick(r.ids.data(), r.vals.data(), r.probs.data(), k_top,
++                           ze::inverse_temperature(law.temperature), seed, position);
++    }
++};
++
++uint64_t extend(uint64_t prefix, int32_t token) {
++    return ze::mix(prefix ^ (static_cast<uint64_t>(static_cast<uint32_t>(token)) + 0x9E37ULL));
++}
++
++// ---- Synthetic drafter and the tree builder of selector_tree_kernel ----
++
++enum class Drafter { equal, perturbed, reordered, disjoint, zeros };
++constexpr std::array<const char*, 5> k_drafters{"equal", "perturbed", "reordered", "disjoint", "zeros"};
++
++struct List {
++    std::array<int32_t, k_list> ids{};
++    std::array<float, k_list> q{};
++};
++
++List propose(const Model& m, Drafter kind, uint64_t prefix) {
++    const Row r = m.row(prefix);
++    Noise n(prefix ^ 77);
++    std::vector<std::pair<float, int32_t>> c;
++    for (std::size_t i = 0; i < k_top; ++i) {
++        float q = r.probs[i];
++        int32_t id = r.ids[i];
++        if (kind == Drafter::perturbed) q = (q + 1e-4f) * static_cast<float>(std::exp(1.5 * n.normal()));
++        if (kind == Drafter::reordered) q = r.probs[(i * 7 + 3) % k_top];
++        if (kind == Drafter::disjoint) id += m.vocab + 100;
++        if (kind == Drafter::zeros && n.unit() < 0.5) q = 0.0f;
++        c.emplace_back(q, id);
++    }
++    std::stable_sort(c.begin(), c.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
++    List l;
++    float sum = 0;
++    for (const auto& x : c) sum += x.first;
++    for (std::size_t i = 0; i < k_list; ++i) {
++        l.ids[i] = c[i].second;
++        l.q[i] = sum > 0 ? c[i].first / sum : 0.0f;
++    }
++    return l;
++}
++
++struct Tree {
++    int n = 1;
++    std::array<int32_t, k_nodes> token{};
++    std::array<int, k_nodes> parent{};
++    std::array<int, k_nodes> depth{};
++    std::array<float, k_nodes> path{};    // mass, or log Phi path score
++};
++
++struct Ranking {
++    bool ze = false;
++    float beta = 0.25f;
++    float inv_qt = 1.0f;
++};
++
++// Best first: repeatedly add the best candidate whose parent is already in the tree.
++Tree build(const std::function<List(uint64_t)>& lists, uint64_t root, int rows, const Ranking& rank,
++           uint64_t seed, uint64_t position) {
++    Tree t;
++    std::array<uint64_t, k_nodes> prefix{root};
++    std::array<float, k_nodes> path{rank.ze ? 0.0f : 1.0f};
++    std::array<int, k_nodes> children{};
++    std::array<std::array<float, k_list>, k_nodes> score{};
++    std::array<std::array<bool, k_list>, k_nodes> used{};
++    std::array<List, k_nodes> list{};
++    for (int step = 0; step < rows - 1; ++step) {
++        const auto u = static_cast<std::size_t>(step);
++        if (t.depth[u] < k_nodes - 1) {
++            list[u] = lists(prefix[u]);
++            if (rank.ze) {
++                ze::ze_rank(list[u].ids.data(), list[u].q.data(), k_list, rank.beta, rank.inv_qt, seed,
++                            position + static_cast<uint64_t>(t.depth[u]), score[u].data());
++                for (float& s : score[u]) s += path[u];
++            } else {
++                for (std::size_t k = 0; k < k_list; ++k) score[u][k] = list[u].q[k] * path[u] * 0.95f;
++            }
++        }
++        float best = -INFINITY;
++        std::size_t bu = 0, bk = 0;
++        for (std::size_t a = 0; a <= u; ++a) {
++            if (t.depth[a] >= k_nodes - 1 || children[a] >= k_children) continue;
++            for (std::size_t k = 0; k < k_list; ++k) {
++                if (!used[a][k] && score[a][k] > best) best = score[a][k], bu = a, bk = k;
++            }
++        }
++        const auto v = u + 1;
++        used[bu][bk] = true;
++        ++children[bu];
++        t.token[v] = list[bu].ids[bk];
++        t.parent[v] = static_cast<int>(bu);
++        t.depth[v] = t.depth[bu] + 1;
++        path[v] = t.path[v] = best;
++        prefix[v] = extend(prefix[bu], t.token[v]);
++        ++t.n;
++    }
++    return t;
++}
++
++// ---- Token for token: target-only decoding against speculative rounds ----
++
++// A constraint as spec.cpp sees it: free text until a trigger token, then a mask for a few tokens. While
++// it is pending it can refuse a token, which is then sampled again at the same position with the mask.
++struct Constraint {
++    bool enabled = false;
++    int masked = 0;    // tokens still to be masked
++    bool active() const { return masked > 0; }
++    bool refuses(int32_t t) const { return enabled && !active() && t % 21 == 0; }
++    void enforce() { masked = 1; }
++    void accept(int32_t t) {
++        if (masked > 0) --masked;
++        else if (enabled && t % 13 == 1) masked = 3;
++    }
++};
++
++struct Decode {
++    std::vector<int32_t> tokens;
++    int rounds = 0, shortened = 0, refused = 0, in_tree_stop = 0, bonus = 0, masked = 0;
++};
++
++Decode target_only(const Model& m, uint64_t seed, int limit, bool constrained) {
++    Decode out;
++    Constraint c{constrained};
++    uint64_t prefix = seed * 31 + 7;
++    while (static_cast<int>(out.tokens.size()) < limit) {
++        const uint64_t position = out.tokens.size();
++        int32_t t = m.pick(prefix, seed, position, c.active());
++        if (c.refuses(t)) {
++            c.enforce();
++            t = m.pick(prefix, seed, position, true);
++        }
++        c.accept(t);
++        out.tokens.push_back(t);
++        prefix = extend(prefix, t);
++        if (t == m.eos) break;
++    }
++    return out;
++}
++
++// Mirrors run_spec_decode: position = tokens generated so far, for the verifier and for the drafter.
++Decode speculative(const Model& m, uint64_t seed, int limit, bool constrained, Drafter kind,
++                   const Ranking& rank, int width) {
++    Decode out;
++    Constraint c{constrained};
++    Noise shape(seed ^ 991);
++    uint64_t prefix = seed * 31 + 7;
++    const auto lists = [&](uint64_t at) { return propose(m, kind, at); };
++    while (static_cast<int>(out.tokens.size()) < limit) {
++        const uint64_t base = out.tokens.size();
++        ++out.rounds;
++        std::vector<int32_t> round;
++        const int form = c.active() || base == 0 ? 0 : shape.below(12);
++        if (form == 0) {    // one row: first token, constrained text
++            out.masked += c.active();
++            round.push_back(m.pick(prefix, seed, base, c.active()));
++        } else if (form <= 2) {    // linear, up to 7 drafts, or wide with 15
++            uint64_t at = prefix, verified = prefix;
++            for (int i = 0, k = form == 1 ? 7 : 15; i <= k; ++i) {
++                const int32_t t = m.pick(verified, seed, base + static_cast<uint64_t>(i));
++                round.push_back(t);
++                const int32_t draft = lists(at).ids[0];
++                if (i == k || t != draft) break;
++                at = verified = extend(verified, t);
++            }
++        } else {
++            const int rows = width != 0 ? width : (shape.below(2) ? 8 : 4);
++            const Tree t = build(lists, prefix, rows, rank, seed, base);
++            uint64_t at = prefix;
++            int cur = 0;
++            for (;;) {
++                const int32_t z = m.pick(at, seed, base + round.size());
++                round.push_back(z);
++                int next = -1;
++                bool leaf = true;
++                for (int v = cur + 1; v < t.n; ++v) {
++                    if (t.parent[static_cast<std::size_t>(v)] != cur) continue;
++                    leaf = false;
++                    if (next < 0 && t.token[static_cast<std::size_t>(v)] == z) next = v;
++                }
++                if (next < 0) {
++                    out.bonus += leaf;
++                    break;
++                }
++                cur = next;
++                at = extend(at, z);
++            }
++        }
++        for (std::size_t i = 0; i < round.size(); ++i) {
++            int32_t t = round[i];
++            const bool was_active = c.active();
++            if (c.refuses(t)) {    // the rest of the round is dropped, the position is sampled again
++                ++out.refused;
++                c.enforce();
++                break;
++            }
++            c.accept(t);
++            out.tokens.push_back(t);
++            prefix = extend(prefix, t);
++            if (t == m.eos) {
++                out.in_tree_stop += i + 1 < round.size();
++                return out;
++            }
++            if (static_cast<int>(out.tokens.size()) >= limit) return out;
++            if (!was_active && c.active() && i + 1 < round.size()) {
++                ++out.shortened;
++                break;
++            }
++        }
++    }
++    return out;
++}
++
++void test_exactness() {
++    Decode total;
++    long tokens = 0, runs = 0;
++    std::map<std::string, std::array<double, 2>> rate;
++    for (const int vocab : {37, 248320}) {
++        for (const Law law : {Law{0.8f, 0.95f, 0.0f}, Law{1.0f, 1.0f, 0.0f}, Law{0.6f, 0.9f, 0.05f}}) {
++            for (uint64_t seed = 0; seed < 40; ++seed) {
++                Model m;
++                m.key = seed * 1000003 + static_cast<uint64_t>(vocab);
++                m.vocab = vocab;
++                m.law = law;
++                const bool constrained = seed % 2 != 0;
++                const int limit = seed % 5 == 0 ? 9 : 60;
++                const Decode want = target_only(m, seed, limit, constrained);
++                for (int kind = 0; kind < 5; ++kind) {
++                    for (const int width : {4, 8, 0}) {
++                        for (const Ranking rank : {Ranking{}, Ranking{true, 0.25f, 1.0f},
++                                                   Ranking{true, 1.0f, 1.25f}}) {
++                            const Decode got = speculative(m, seed, limit, constrained,
++                                                           static_cast<Drafter>(kind), rank, width);
++                            SEPPIA_TEST_CHECK(got.tokens == want.tokens);
++                            ++runs;
++                            tokens += static_cast<long>(got.tokens.size());
++                            total.shortened += got.shortened;
++                            total.refused += got.refused;
++                            total.in_tree_stop += got.in_tree_stop;
++                            total.bonus += got.bonus;
++                            total.masked += got.masked;
++                            auto& r = rate[std::string(k_drafters[static_cast<std::size_t>(kind)]) +
++                                           (rank.ze ? " ze" : " ordinary")];
++                            r[0] += static_cast<double>(got.tokens.size());
++                            r[1] += got.rounds;
++                        }
++                    }
++                }
++            }
++        }
++    }
++    std::printf("  %ld runs, %ld tokens equal to target-only decoding\n", runs, tokens);
++    std::printf("  shortened %d  refused %d  stop inside a round %d  bonus %d  masked rows %d\n",
++                total.shortened, total.refused, total.in_tree_stop, total.bonus, total.masked);
++    for (const auto& [name, r] : rate) std::printf("  %-20s %.2f tokens/round\n", name.c_str(), r[0] / r[1]);
++    SEPPIA_TEST_CHECK(total.shortened > 100 && total.refused > 100 && total.bonus > 100 &&
++                      total.masked > 100);
++}
++
++void test_edges() {
++    // Equal scores: the smaller id wins, whatever the order of the list.
++    SEPPIA_TEST_CHECK(ze::wins(1.0f, 3, 1.0f, 4) && !ze::wins(1.0f, 4, 1.0f, 3));
++    Noise n(5);
++    for (int i = 0; i < 2000; ++i) {
++        const uint64_t seed = n.bits();
++        std::array<int32_t, 6> ids{9, 4, 70, 2, 33, 8};
++        std::array<float, 6> z{5, 4, 4, 3, 2, 1};
++        std::array<float, 6> p{.4f, .2f, .2f, .1f, .1f, 0};
++        const int32_t a = ze::ze_pick(ids.data(), z.data(), p.data(), 6, 1.0f, seed, 3);
++        SEPPIA_TEST_CHECK(a != 8);    // outside the support
++        for (int s = 0; s < 6; ++s) {
++            const auto x = static_cast<std::size_t>(n.below(6)), y = static_cast<std::size_t>(n.below(6));
++            std::swap(ids[x], ids[y]);
++            std::swap(z[x], z[y]);
++            std::swap(p[x], p[y]);
++        }
++        SEPPIA_TEST_CHECK(a == ze::ze_pick(ids.data(), z.data(), p.data(), 6, 1.0f, seed, 3));
++    }
++    const std::array<int32_t, 2> one{12, 13};
++    const std::array<float, 2> z{3, 1}, p{1, 0}, dead{0, 0};
++    SEPPIA_TEST_CHECK(ze::ze_pick(one.data(), z.data(), p.data(), 2, 1.0f, 1, 1) == 12);
++    SEPPIA_TEST_CHECK(ze::ze_pick(one.data(), z.data(), dead.data(), 2, 1.0f, 1, 1) == 12);
++
++    // Phi sums to one, q = 0 ranks last, the order within one list does not depend on beta.
++    for (int i = 0; i < 500; ++i) {
++        std::array<int32_t, 8> ids{};
++        std::array<float, 8> q{}, a{}, b{};
++        for (std::size_t k = 0; k < 8; ++k) {
++            ids[k] = n.below(248320);
++            q[k] = k == 5 ? 0.0f : static_cast<float>(n.unit() * 0.1);
++        }
++        const uint64_t seed = n.bits();
++        ze::ze_rank(ids.data(), q.data(), 8, 0.1f, 1.0f, seed, 9, a.data());
++        ze::ze_rank(ids.data(), q.data(), 8, 2.0f, 1.0f, seed, 9, b.data());
++        double sum = 0;
++        for (std::size_t k = 0; k < 8; ++k) {
++            sum += std::exp(static_cast<double>(a[k]));
++            if (k != 5) SEPPIA_TEST_CHECK(a[k] > a[5] && b[k] > b[5]);
++        }
++        SEPPIA_TEST_CHECK(std::fabs(sum - 1) < 1e-5);
++        SEPPIA_TEST_CHECK(std::max_element(a.begin(), a.end()) - a.begin() ==
++                          std::max_element(b.begin(), b.end()) - b.begin());
++    }
++}
++
++// ---- Frequencies ----
++
++// Upper tail of chi-square by Wilson and Hilferty.
++double chi2_p(double x, double df) {
++    const double z = (std::cbrt(x / df) - (1 - 2 / (9 * df))) / std::sqrt(2 / (9 * df));
++    return 0.5 * std::erfc(z / std::sqrt(2.0));
++}
++
++void test_frequency() {
++    constexpr int k_draws = 1000000;
++    struct Case {
++        const char* name;
++        int k;
++        Law law;
++    };
++    const Case cases[] = {{"temperature 1", 20, {1.0f, 1.0f, 0.0f}},
++                          {"temperature 0.6", 20, {0.6f, 1.0f, 0.0f}},
++                          {"temperature 2, top-k 5", 5, {2.0f, 1.0f, 0.0f}},
++                          {"min-p 0.05", 20, {1.0f, 1.0f, 0.05f}},
++                          {"top-p 0.8", 20, {1.0f, 0.8f, 0.0f}},
++                          {"production 0.8 / 20 / 0.95", 20, {0.8f, 0.95f, 0.0f}},
++                          {"all filters", 12, {1.3f, 0.9f, 0.02f}}};
++    for (const Case& c : cases) {
++        // Expected law in double, from the definition: top-k, temperature, min-p, then top-p.
++        Noise n(static_cast<uint64_t>(c.k) * 7 + 3);
++        std::array<int32_t, 20> ids{};
++        std::array<float, 20> z{}, p{};
++        for (std::size_t i = 0; i < 20; ++i) {
++            z[i] = static_cast<float>(20 - 0.45 * static_cast<double>(i) - 0.3 * n.unit());
++            ids[i] = n.below(248320);
++        }
++        std::array<double, 20> want{};
++        double sum = 0;
++        for (int i = 0; i < c.k; ++i) {
++            const double w = std::exp((z[static_cast<std::size_t>(i)] - z[0]) / double{c.law.temperature});
++            want[static_cast<std::size_t>(i)] = w >= double{c.law.min_p} ? w : 0;
++            sum += want[static_cast<std::size_t>(i)];
++        }
++        double cdf = 0, kept = 0;
++        for (double& w : want) {
++            w /= sum;
++            const bool keep = c.law.top_p >= 1 || cdf < double{c.law.top_p};
++            cdf += w;
++            if (!keep) w = 0;
++            kept += w;
++        }
++        for (double& w : want) w /= kept;
++
++        ze::sorted_topk_probs(z.data(), c.k, c.law.temperature, c.law.top_p, c.law.min_p, p.data());
++        std::map<int32_t, int> seen;
++        for (int d = 0; d < k_draws; ++d) {
++            // Half the draws walk through positions, half through seeds.
++            const uint64_t seed = d % 2 ? 99 : static_cast<uint64_t>(d) * 7919;
++            const uint64_t position = d % 2 ? static_cast<uint64_t>(d) : 4;
++            ++seen[ze::ze_pick(ids.data(), z.data(), p.data(), c.k,
++                               ze::inverse_temperature(c.law.temperature), seed, position)];
++        }
++        double x = 0, rare_want = 0, rare_got = 0;
++        int cells = 0, counted = 0;
++        const auto cell = [&](double got, double e) {
++            x += (got - e) * (got - e) / e;
++            ++cells;
++        };
++        for (std::size_t i = 0; i < 20; ++i) {
++            const int got = seen[ids[i]];
++            counted += got;
++            if (want[i] <= 0) {
++                SEPPIA_TEST_EQ(got, 0);
++                continue;
++            }
++            const double e = want[i] * k_draws;
++            if (e < 50) {    // pooled into one cell
++                rare_want += e;
++                rare_got += got;
++            } else {
++                cell(got, e);
++            }
++        }
++        if (rare_want >= 5) cell(rare_got, rare_want);
++        SEPPIA_TEST_EQ(counted, k_draws);
++        const double tail = chi2_p(x, cells - 1);
++        std::printf("  %-28s cells %2d  chi2 %6.2f  p %.3f\n", c.name, cells, x, tail);
++        SEPPIA_TEST_CHECK(tail > 1e-4);
++    }
++}
++
++// ---- Acceptance study. Printed, not asserted, except that q = p accepts the whole budget ----
++
++constexpr int k_world = 64;    // vocabulary of the study, so a 16-entry list can miss
++
++struct Study {
++    const char* name;
++    double noise;    // on log q
++    double power;    // q ~ p^power: below 1 under-confident, above 1 over-confident
++    float temperature;    // of the target. The drafter sees temperature 1
++    bool chat = false;    // mixture of easy, open and misread positions, see make_pair
++    double mass = 1.0;    // the learned scorer keeps some probability for "none of the candidates"
++};
++
++struct Pair {
++    std::array<double, k_world> logit{};    // target logit at temperature 1
++    std::array<double, k_world> logq{};
++};
++
++Pair make_pair(const Study& s, uint64_t prefix) {
++    Noise n(prefix);
++    Pair out;
++    if (s.chat) {
++        // Set by hand so that ordinary four-row trees accept 0/1/2/3 tokens in about 34/34/27/5% of
++        // rounds. Measured chat: 34/41/19/6%. List misses at the stop are 27% here, 41% measured.
++        const double kind = n.unit();
++        const bool misread = kind > 0.78;    // the drafter expects something else
++        const double sharp = kind < 0.3 ? 3.0 : std::exp(0.4 * n.normal() + 0.9);
++        for (std::size_t i = 0; i < k_world; ++i) {
++            const std::size_t seen = misread ? (i * 37 + 11) % k_world : i;
++            out.logit[i] = -sharp * std::log1p(static_cast<double>(i)) + 0.3 * n.normal();
++            out.logq[i] = -(misread ? 1.3 : sharp) * std::log1p(static_cast<double>(seen)) +
++                          s.noise * n.normal();
++        }
++        return out;
++    }
++    const double sharp = std::exp(1.1 * n.normal() + 0.35);
++    for (std::size_t i = 0; i < k_world; ++i) {
++        out.logit[i] = -sharp * std::log1p(static_cast<double>(i)) + 0.5 * n.normal();
++        out.logq[i] = s.power * out.logit[i] + s.noise * n.normal();
++    }
++    return out;
++}
++
++List study_list(const Pair& p, double mass) {
++    std::array<int, k_world> order{};
++    std::iota(order.begin(), order.end(), 0);
++    std::sort(order.begin(), order.end(), [&](int a, int b) {
++        return p.logq[static_cast<std::size_t>(a)] > p.logq[static_cast<std::size_t>(b)];
++    });
++    double sum = 0;
++    for (const double x : p.logq) sum += std::exp(x);
++    List l;
++    for (std::size_t i = 0; i < k_list; ++i) {
++        l.ids[i] = order[i];
++        l.q[i] = static_cast<float>(mass * std::exp(p.logq[static_cast<std::size_t>(order[i])]) / sum);
++    }
++    return l;
++}
++
++int32_t study_pick(const Pair& p, float temperature, uint64_t seed, uint64_t position) {
++    std::array<int32_t, k_world> ids{};
++    std::array<float, k_world> z{}, ones{};
++    for (std::size_t i = 0; i < k_world; ++i) {
++        ids[i] = static_cast<int32_t>(i);
++        z[i] = static_cast<float>(p.logit[i]);
++        ones[i] = 1.0f;
++    }
++    return ze::ze_pick(ids.data(), z.data(), ones.data(), k_world, ze::inverse_temperature(temperature),
++                       seed, position);
++}
++
++// Accepted draft tokens per round for one tree policy.
++// Why a round stopped. Same classes as tools/roundlog.py.
++enum Stop : uint8_t {
++    absent,         // the sampled token is not in the drafter's 16-candidate list
++    not_offered,    // listed, and the stop node has children, but not this one
++    childless,      // listed, the stop node has no child, another branch goes deeper
++    tree_end,       // listed, no node of the tree is deeper than the stop node
++    k_stops
++};
++
++struct Accepted {
++    double mean = 0;
++    std::array<double, k_nodes> share{};    // rounds with exactly this many accepted tokens
++    std::array<double, k_stops> stop{};
++    std::vector<uint8_t> count, why;        // per round
++};
++
++Accepted tree_accept(const Study& s, const Ranking& rank, int rows, int rounds) {
++    Accepted out;
++    for (int r = 0; r < rounds; ++r) {
++        const uint64_t seed = ze::mix(static_cast<uint64_t>(r) + 5000);
++        const uint64_t root = ze::mix(seed ^ 0xABCD);
++        const auto lists = [&](uint64_t at) { return study_list(make_pair(s, at), s.mass); };
++        const Tree t = build(lists, root, rows, rank, seed, 10);
++        uint64_t at = root;
++        int cur = 0;
++        for (uint64_t d = 0;; ++d) {
++            const int32_t z = study_pick(make_pair(s, at), s.temperature, seed, 10 + d);
++            int next = -1;
++            for (int v = cur + 1; v < t.n && next < 0; ++v) {
++                if (t.parent[static_cast<std::size_t>(v)] == cur &&
++                    t.token[static_cast<std::size_t>(v)] == z) {
++                    next = v;
++                }
++            }
++            if (next < 0) {
++                const List l = lists(at);
++                Stop why = absent;
++                if (std::find(l.ids.begin(), l.ids.end(), z) != l.ids.end()) {
++                    why = tree_end;
++                    for (std::size_t v = 1; v < static_cast<std::size_t>(t.n); ++v) {
++                        if (t.parent[v] == cur) why = not_offered;
++                        if (why == tree_end && t.depth[v] == static_cast<int>(d) + 1) why = childless;
++                    }
++                }
++                out.stop[why] += 1.0 / rounds;
++                out.why.push_back(why);
++                out.count.push_back(static_cast<uint8_t>(d));
++                out.share[d] += 1.0 / rounds;
++                out.mean += static_cast<double>(d) / rounds;
++                break;
++            }
++            cur = next;
++            at = extend(at, z);
++        }
++    }
++    return out;
++}
++
++void study() {
++    const Study studies[] = {{"q = p", 0.0, 1.0, 1.0f},
++                             {"noise 0.3", 0.3, 1.0, 1.0f},
++                             {"noise 0.7", 0.7, 1.0, 1.0f},
++                             {"noise 1.2", 1.2, 1.0, 1.0f},
++                             {"noise 2.0", 2.0, 1.0, 1.0f},
++                             {"under-confident, right order", 0.0, 0.4, 1.0f},
++                             {"over-confident, right order", 0.0, 2.5, 1.0f},
++                             {"noise 0.7, target T 0.6", 0.7, 1.0, 0.6f},
++                             {"noise 1.2, target T 0.6", 1.2, 1.0, 0.6f},
++                             {"noise 0, target T 0.3", 0.0, 1.0, 0.3f},
++                             {"chat-like mixture", 0.7, 1.0, 1.0f, true, 0.4}};
++    constexpr int k_rounds = 3000;
++    std::printf("  One depth: share of rounds whose sampled token is among the first n candidates.\n"
++                "  beta does not change the order inside one list, so it does not appear here.\n");
++    std::printf("  %-30s %21s %21s %21s %7s\n", "drafter", "ordinary n=1,2,3", "ZE q as is", "ZE q at T",
++                "TV");
++    for (const Study& s : studies) {
++        std::array<std::array<int, 3>, 3> hit{};
++        double tv = 0;
++        for (int r = 0; r < 4 * k_rounds; ++r) {
++            const uint64_t seed = ze::mix(static_cast<uint64_t>(r) + 91);
++            const Pair p = make_pair(s, ze::mix(seed ^ 0xABCD));
++            const List l = study_list(p, s.mass);
++            const int32_t z = study_pick(p, s.temperature, seed, 3);
++            double sp = 0, sq = 0, d = 0;
++            for (std::size_t i = 0; i < k_world; ++i) {
++                sp += std::exp(p.logit[i] / double{s.temperature});
++                sq += std::exp(p.logq[i]);
++            }
++            for (std::size_t i = 0; i < k_world; ++i) {
++                d += std::fabs(std::exp(p.logit[i] / double{s.temperature}) / sp - std::exp(p.logq[i]) / sq);
++            }
++            tv += d / 2;
++            for (std::size_t mode = 0; mode < 3; ++mode) {
++                std::array<float, k_list> score = l.q;
++                if (mode > 0) {
++                    ze::ze_rank(l.ids.data(), l.q.data(), k_list, 0.25f,
++                                mode == 1 ? 1.0f : 1.0f / s.temperature, seed, 3, score.data());
++                }
++                int better = k_list;
++                for (std::size_t k = 0; k < k_list; ++k) {
++                    if (l.ids[k] != z) continue;
++                    better = static_cast<int>(std::count_if(score.begin(), score.end(),
++                                                            [&](float x) { return x > score[k]; }));
++                }
++                for (int n = 0; n < 3; ++n) hit[mode][static_cast<std::size_t>(n)] += better <= n;
++            }
++        }
++        std::printf("  %-30s", s.name);
++        for (const auto& h : hit) {
++            std::printf("   %.3f %.3f %.3f", h[0] / (4.0 * k_rounds), h[1] / (4.0 * k_rounds),
++                        h[2] / (4.0 * k_rounds));
++        }
++        std::printf("  %.3f\n", tv / (4 * k_rounds));
++    }
++
++    std::printf("\n  Trees: accepted draft tokens per round. 'at T' applies the target temperature to q.\n");
++    std::printf("  %-30s %4s %8s", "drafter", "rows", "ordinary");
++    const float betas[] = {0.1f, 0.25f, 0.5f, 1.0f, 2.0f};
++    for (const float b : betas) std::printf("  b=%-5.2f", static_cast<double>(b));
++    std::printf("   at T, b=0.25\n");
++    for (const Study& s : studies) {
++        for (const int rows : {4, 8}) {
++            std::printf("  %-30s %4d %8.3f", s.name, rows, tree_accept(s, Ranking{}, rows, k_rounds).mean);
++            for (const float b : betas) {
++                const double a = tree_accept(s, Ranking{true, b, 1.0f}, rows, k_rounds).mean;
++                std::printf("  %7.3f", a);
++            }
++            std::printf("   %7.3f\n",
++                        tree_accept(s, Ranking{true, 0.25f, 1.0f / s.temperature}, rows, k_rounds).mean);
++        }
++    }
++    std::printf("\n  Why rounds stop, %% of rounds, ordinary and then ZE at b=0.25 with q as is. Both rankings meet the\n"
++                "  same draws. Captured: rounds that ordinary ranking stopped at a listed token and where ZE\n"
++                "  accepts more. Lost: rounds of any kind where ZE accepts fewer.\n");
++    std::printf("  %-30s %4s  %27s  %27s %8s %6s\n", "drafter", "rows", "absent/not off./childl./end",
++                "absent/not off./childl./end", "captured", "lost");
++    for (const Study& s : studies) {
++        for (const int rows : {4, 8}) {
++            const Accepted o = tree_accept(s, Ranking{}, rows, k_rounds);
++            const Accepted z = tree_accept(s, Ranking{true, 0.25f, 1.0f}, rows, k_rounds);
++            int listed = 0, captured = 0, lost = 0;
++            for (std::size_t i = 0; i < o.why.size(); ++i) {
++                listed += o.why[i] != absent;
++                captured += o.why[i] != absent && z.count[i] > o.count[i];
++                lost += z.count[i] < o.count[i];
++            }
++            std::printf("  %-30s %4d ", s.name, rows);
++            for (const Accepted* x : {&o, &z}) {
++                for (const double v : x->stop) std::printf(" %6.1f", 100 * v);
++                std::printf(" ");
++            }
++            std::printf(" %6.1f%% %5.1f%%\n", 100.0 * captured / std::max(1, listed),
++                        100.0 * lost / k_rounds);
++        }
++    }
++    // The engine's width rule takes 8 rows when nodes 4-7 weigh more than 0.19 times the root and nodes 1-3.
++    std::printf("\n  Width rule: median ratio and share of 8-row rounds, on drafter masses and on Phi path scores\n");
++    std::printf("  %-30s %13s", "drafter", "raw");
++    for (const float b : betas) std::printf("  ze b=%-6.2f", static_cast<double>(b));
++    std::printf("\n");
++    for (const Study& s : studies) {
++        std::printf("  %-30s", s.name);
++        for (int mode = -1; mode < static_cast<int>(std::size(betas)); ++mode) {
++            const Ranking rank = mode < 0 ? Ranking{} : Ranking{true, betas[mode], 1.0f};
++            std::vector<double> ratio;
++            for (int r = 0; r < k_rounds; ++r) {
++                const uint64_t seed = ze::mix(static_cast<uint64_t>(r) + 5000);
++                const auto lists = [&](uint64_t at) { return study_list(make_pair(s, at), s.mass); };
++                const Tree t = build(lists, ze::mix(seed ^ 0xABCD), 8, rank, seed, 10);
++                double small = 1, extra = 0;
++                for (std::size_t v = 1; v < k_nodes; ++v) {
++                    (v <= 3 ? small : extra) += rank.ze ? std::exp(double{t.path[v]}) : double{t.path[v]};
++                }
++                ratio.push_back(extra / small);
++            }
++            const auto wide = std::count_if(ratio.begin(), ratio.end(), [](double x) { return x > 0.19; });
++            std::nth_element(ratio.begin(), ratio.begin() + k_rounds / 2, ratio.end());
++            std::printf("  %.2f %5.1f%%", ratio[k_rounds / 2], 100.0 * static_cast<double>(wide) / k_rounds);
++        }
++        std::printf("\n");
++    }
++    std::printf("\n  Chat-like mixture, four rows: share of rounds with 0/1/2/3 accepted\n");
++    for (const bool ze_rank : {false, true}) {
++        const Accepted a = tree_accept(studies[std::size(studies) - 1], Ranking{ze_rank, 0.25f, 1.0f}, 4,
++                                       4 * k_rounds);
++        std::printf("  %-10s %.3f %.3f %.3f %.3f\n", ze_rank ? "ZE" : "ordinary", a.share[0], a.share[1],
++                    a.share[2], a.share[3]);
++    }
++}
++
++// With q = p and every supported token listed, the winner is always the first candidate, so a chain of
++// winners is accepted to the end of the budget once ranking is sharp enough to build that chain.
++void test_equal_drafter() {
++    Model m;
++    m.vocab = 5000;
++    m.support = 16;    // the whole support fits the candidate list
++    m.law = {0.8f, 1.0f, 0.0f};
++    int first = 0, total = 0;
++    for (uint64_t seed = 0; seed < 3000; ++seed) {
++        const uint64_t root = ze::mix(seed);
++        const List l = propose(m, Drafter::equal, root);
++        std::array<float, k_list> phi{};
++        ze::ze_rank(l.ids.data(), l.q.data(), k_list, 0.25f, 1.0f, seed, 2, phi.data());
++        const auto best = static_cast<std::size_t>(std::max_element(phi.begin(), phi.end()) - phi.begin());
++        first += l.ids[best] == m.pick(root, seed, 2);
++        ++total;
++        // A very large beta makes Phi one-hot, which leaves only the chain.
++        for (const int rows : {4, 8}) {
++            const auto lists = [&](uint64_t at) { return propose(m, Drafter::equal, at); };
++            const Tree t = build(lists, root, rows, Ranking{true, 1e4f, 1.0f}, seed, 2);
++            uint64_t at = root;
++            int cur = 0;
++            for (uint64_t d = 0; cur >= 0 && cur < t.n; ++d) {
++                const int32_t z = m.pick(at, seed, 2 + d);
++                int next = -1;
++                for (int v = cur + 1; v < t.n; ++v) {
++                    if (t.parent[static_cast<std::size_t>(v)] == cur &&
++                        t.token[static_cast<std::size_t>(v)] == z) next = v;
++                }
++                if (next < 0) {
++                    SEPPIA_TEST_EQ(static_cast<int>(d), rows - 1);
++                    break;
++                }
++                cur = next;
++                at = extend(at, z);
++            }
++        }
++    }
++    std::printf("  q = p: the first candidate is the sampled token in %d of %d lists\n", first, total);
++    SEPPIA_TEST_EQ(first, total);
++}
++
++}  // namespace
++
++int main() {
++    return test::run("ze", [] {
++        std::printf("[variate]\n");
++        test_exponential();
++        test_vectors();
++        std::printf("[edges]\n");
++        test_edges();
++        std::printf("[target-only against speculative]\n");
++        test_exactness();
++        std::printf("[frequency] 1,000,000 draws each, chi-square, fails below p = 1e-4\n");
++        test_frequency();
++        std::printf("[equal drafter]\n");
++        test_equal_drafter();
++        std::printf("[acceptance study]\n");
++        study();
++    });
++}
+--- /dev/null
++++ b/tests/l0/kernels_race.cpp
+@@ -0,0 +1,364 @@
++// GPU picks of the race law against the host reference in kernels/head/ze.cuh.
++//
++// Given the support the kernel computed, the pick must equal the host's bit for bit: both sides use the
++// same correctly rounded operations. Only the filter uses exp and log, so host and GPU may disagree
++// about one token at the edge of top-p or min-p. Those rows are counted, and fail unless the edge is
++// within k_edge of the limit.
++#include "l0_common.h"
++
++#include "core/hftrace.h"
++#include "kernels/head/head.h"
++#include "kernels/head/race.h"
++#include "kernels/head/ze.cuh"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdio>
++#include <limits>
++#include <numeric>
++#include <vector>
++
++using namespace seppia;
++using namespace seppia::test::l0;
++namespace head = seppia::kernels::head;
++namespace ze = seppia::kernels::head::ze;
++
++namespace {
++
++constexpr int k_vocab = 248320;
++constexpr double k_edge = 1e-5;
++constexpr float k_inf = std::numeric_limits<float>::infinity();
++
++struct Rows {
++    int n = 0;
++    int k = 0;
++    std::vector<int32_t> ids;
++    std::vector<float> vals;
++};
++
++// Sorted top-k rows: random, flat, equal logits, near ties, one dominant token, and very large logits.
++Rows make_rows(Rng& rng, int n, int k) {
++    Rows r{n, k, {}, {}};
++    for (int row = 0; row < n; ++row) {
++        std::vector<std::pair<float, int32_t>> e;
++        while (static_cast<int>(e.size()) < k) {
++            const int32_t id = static_cast<int32_t>(rng.next() % k_vocab);
++            if (std::any_of(e.begin(), e.end(), [&](const auto& x) { return x.second == id; })) continue;
++            const int i = static_cast<int>(e.size());
++            float v = 0.0f;
++            switch (row % 6) {
++                case 0: v = static_cast<float>(20.0 + 3.0 * rng.normal()); break;
++                case 1: v = static_cast<float>(20.0 + 0.05 * rng.normal()); break;
++                case 2: v = 21.375f; break;
++                case 3: v = std::nextafter(21.375f, i % 2 != 0 ? 0.0f : 100.0f); break;
++                case 4: v = i == 0 ? 40.0f : static_cast<float>(18.0 + rng.normal()); break;
++                default: v = static_cast<float>(300.0 + 2.0 * rng.normal()); break;
++            }
++            e.emplace_back(v, id);
++        }
++        std::sort(e.begin(), e.end(), [](const auto& a, const auto& b) {
++            return a.first > b.first || (a.first == b.first && a.second < b.second);
++        });
++        for (const auto& [v, id] : e) {
++            r.ids.push_back(id);
++            r.vals.push_back(v);
++        }
++    }
++    return r;
++}
++
++int32_t host_pick(const int32_t* ids, const float* vals, const float* probs, int k, float temperature,
++                  uint64_t seed, uint64_t position) {
++    return ze::ze_pick(ids, vals, probs, k, ze::inverse_temperature(temperature), seed, position);
++}
++
++// Smallest distance of the host filter from its limits, for rows where the supports differ.
++double edge_distance(const float* vals, int k, const head::SamplingParams& p) {
++    std::vector<double> w(static_cast<std::size_t>(k));
++    double best = 1.0, sum = 0.0;
++    for (int i = 0; i < k; ++i) {
++        w[i] = std::exp((static_cast<double>(vals[i]) - vals[0]) / p.temperature);
++        if (p.min_p > 0.0f && i > 0) {
++            best = std::min(best, std::fabs(w[i] / p.min_p - 1.0));
++            if (w[i] < p.min_p) w[i] = 0.0;
++        }
++        sum += w[i];
++    }
++    double cdf = 0.0;
++    for (int i = 0; i < k && p.top_p < 1.0f; ++i) {
++        cdf += w[i] / sum;
++        best = std::min(best, std::fabs(cdf - p.top_p));
++    }
++    return best;
++}
++
++const head::SamplingParams k_laws[] = {
++    {.temperature = 0.8f, .top_k = 20, .top_p = 0.95f},
++    {.temperature = 1.0f, .top_k = 20, .top_p = 1.0f},
++    {.temperature = 0.6f, .top_k = 20, .top_p = 0.9f, .min_p = 0.05f},
++    {.temperature = 1.3f, .top_k = 64, .top_p = 0.99f},
++    {.temperature = 0.2f, .top_k = 1, .top_p = 0.95f},
++    {.temperature = 1.0f, .top_k = 40, .top_p = 1.0f, .min_p = 0.1f},
++};
++
++bool test_rows(const GpuContext& ctx, Rng& rng) {
++    constexpr int k_rows = 1536;
++    bool ok = true;
++    for (const head::SamplingParams& p : k_laws) {
++        const Rows r = make_rows(rng, k_rows, p.top_k);
++        const uint64_t seed = rng.next();
++        const uint64_t position = rng.next() % 200000;
++        DeviceArray<int32_t> ids(r.ids), out(k_rows);
++        DeviceArray<float> vals(r.vals);
++        DeviceArray<hftrace::Dist> dist(k_rows);
++        head::race_topk(ids.get(), vals.get(), k_rows, p.top_k, p, seed, position, out.get(),
++                        ctx.stream.get());
++        for (int i = 0; i < k_rows; ++i) {
++            const std::size_t off = static_cast<std::size_t>(i) * p.top_k;
++            head::record_root(ids.get() + off, vals.get() + off, p.top_k, p, dist.get() + i,
++                              ctx.stream.get());
++        }
++        ctx.sync();
++        const auto got = out.download();
++        const auto d = dist.download();
++        int wrong = 0, near = 0, support = 0, far = 0;
++        for (int i = 0; i < k_rows; ++i) {
++            const int32_t* id = r.ids.data() + static_cast<std::size_t>(i) * p.top_k;
++            const float* v = r.vals.data() + static_cast<std::size_t>(i) * p.top_k;
++            const uint64_t at = position + static_cast<uint64_t>(i);
++            wrong += got[i] != host_pick(id, v, d[i].prob, p.top_k, p.temperature, seed, at);
++            float first = -k_inf, second = -k_inf;
++            std::array<float, 64> probs{};
++            ze::sorted_topk_probs(v, p.top_k, p.temperature, p.top_p, p.min_p, probs.data());
++            bool differs = false;
++            for (int j = 0; j < p.top_k; ++j) {
++                differs |= (probs[j] > 0.0f) != (d[i].prob[j] > 0.0f);
++                if (!(d[i].prob[j] > 0.0f)) continue;
++                const float s = ze::race_score(v[j], ze::inverse_temperature(p.temperature), seed, at,
++                                               id[j]);
++                if (s > first) {
++                    second = first;
++                    first = s;
++                } else {
++                    second = std::max(second, s);
++                }
++            }
++            near += first - second <= 4.0f * std::numeric_limits<float>::epsilon() * std::fabs(first);
++            support += differs;
++            far += differs && edge_distance(v, p.top_k, p) > k_edge;
++        }
++        const bool pass = wrong == 0 && far == 0;
++        ok &= pass;
++        std::printf("%s rows T=%.1f k=%d top_p=%.2f min_p=%.2f: %d rows, wrong %d, near ties %d, "
++                    "support differs %d (unexplained %d)\n",
++                    pass ? "PASS" : "FAIL", static_cast<double>(p.temperature), p.top_k,
++                    static_cast<double>(p.top_p), static_cast<double>(p.min_p), k_rows, wrong, near,
++                    support, far);
++    }
++    return ok;
++}
++
++// Tree and linear verification against the single-row picks of the same rows.
++bool test_verify(const GpuContext& ctx, Rng& rng) {
++    const head::SamplingParams p = k_laws[0];
++    constexpr int k_nodes = seppia::kernels::k_max_tree_nodes;
++    int bad_tree = 0, bad_linear = 0;
++    std::array<int, k_nodes + 1> depth{};
++    for (int round = 0; round < 600; ++round) {
++        const int n = round % 2 == 0 ? 4 : 8;
++        const Rows r = make_rows(rng, n, p.top_k);
++        const uint64_t seed = rng.next();
++        const uint64_t position = rng.next() % 200000;
++        std::vector<int> parent(static_cast<std::size_t>(n), -1), level(static_cast<std::size_t>(n), 0);
++        std::vector<int32_t> pick(static_cast<std::size_t>(n));
++        DeviceArray<int32_t> ids(r.ids);
++        DeviceArray<float> vals(r.vals);
++        DeviceArray<int32_t> one(static_cast<std::size_t>(n));
++        for (int b = 0; b < n; ++b) {
++            if (b > 0) {
++                parent[b] = static_cast<int>(rng.next() % static_cast<uint64_t>(b));
++                level[b] = level[parent[b]] + 1;
++            }
++            const std::size_t off = static_cast<std::size_t>(b) * p.top_k;
++            head::race_topk(ids.get() + off, vals.get() + off, 1, p.top_k, p, seed,
++                            position + static_cast<uint64_t>(level[b]), one.get() + b, ctx.stream.get());
++        }
++        ctx.sync();
++        pick = one.download();
++        seppia::kernels::TreeSpec t{};
++        t.num_nodes = n;
++        for (int b = 1; b < n; ++b) {
++            // The first child usually carries the parent's pick, the others a wrong token.
++            const bool first = t.child_mask[parent[b]] == 0;
++            t.tokens[b] = first && rng.next() % 4 != 0 ? pick[parent[b]] : -1 - b;
++            t.child_mask[parent[b]] = static_cast<uint8_t>(t.child_mask[parent[b]] | (1u << b));
++        }
++        std::vector<int> path{0};
++        for (;;) {
++            int next = -1;
++            for (int c = 1; c < n && next < 0; ++c) {
++                if (parent[c] == path.back() && t.tokens[c] == pick[path.back()]) next = c;
++            }
++            if (next < 0) break;
++            path.push_back(next);
++        }
++        DeviceArray<seppia::kernels::TreeSpec> spec(std::vector<seppia::kernels::TreeSpec>{t});
++        DeviceArray<head::AcceptResult> accept(1);
++        DeviceArray<seppia::kernels::TreeCommit> commit(1);
++        DeviceArray<int32_t> emitted(k_nodes);
++        head::race_accept_tree_topk(ids.get(), vals.get(), p.top_k, spec.get(), p, seed, position,
++                                    accept.get(), commit.get(), emitted.get(), ctx.stream.get());
++        ctx.sync();
++        const auto a = accept.download()[0];
++        const auto c = commit.download()[0];
++        const auto e = emitted.download();
++        bool good = a.accepted == static_cast<int>(path.size()) - 1 && a.next == pick[path.back()] &&
++                    c.count == static_cast<int>(path.size());
++        for (std::size_t i = 0; good && i < path.size(); ++i) {
++            good = c.path[i] == path[i] && e[i] == pick[path[i]];
++        }
++        bad_tree += !good;
++        ++depth[path.size() - 1];
++
++        // Linear draft: right up to a random length.
++        DeviceArray<int32_t> along(static_cast<std::size_t>(n));
++        head::race_topk(ids.get(), vals.get(), n, p.top_k, p, seed, position, along.get(),
++                        ctx.stream.get());
++        ctx.sync();
++        const auto want = along.download();
++        std::vector<int32_t> draft(want.begin(), want.end() - 1);
++        const int right = static_cast<int>(rng.next() % static_cast<uint64_t>(n));
++        if (right < n - 1) draft[right] = -5;
++        DeviceArray<int32_t> dd(draft);
++        head::race_accept_topk(ids.get(), vals.get(), n, p.top_k, dd.get(), p, seed, position,
++                               accept.get(), ctx.stream.get());
++        ctx.sync();
++        const auto l = accept.download()[0];
++        bad_linear += l.accepted != right || l.next != want[right];
++    }
++    const bool ok = bad_tree == 0 && bad_linear == 0;
++    std::printf("%s verify: 600 rounds, tree wrong %d, linear wrong %d, accepted 0/1/2/3+ %d/%d/%d/%d\n",
++                ok ? "PASS" : "FAIL", bad_tree, bad_linear, depth[0], depth[1], depth[2],
++                600 - depth[0] - depth[1] - depth[2]);
++    return ok;
++}
++
++// The full-vocabulary sampler must agree with the top-k sampler, with ties at the k-th value and with
++// masks that leave fewer than k tokens.
++bool test_full(const GpuContext& ctx, Rng& rng) {
++    const head::WorkspaceBytes wb = head::workspace_bytes(8);
++    DeviceArray<uint8_t> scratch(wb.scratch_bytes);
++    DeviceArray<uint32_t> counters(wb.counter_bytes / sizeof(uint32_t));
++    const head::Workspace ws{scratch.get(), scratch.bytes(), counters.get(), counters.bytes()};
++    constexpr int k_rows = 8;
++    bool ok = true;
++    head::SamplingParams laws[std::size(k_laws) + 2];
++    std::copy(std::begin(k_laws), std::end(k_laws), laws);
++    laws[std::size(k_laws)] = {.temperature = 0.9f, .top_k = 0, .top_p = 1.0f};
++    laws[std::size(k_laws) + 1] = {.temperature = 0.9f, .top_k = 100, .top_p = 1.0f};
++    for (const head::SamplingParams& p : laws) {
++        int wrong = 0, far = 0, edge = 0;
++        for (int trial = 0; trial < 6; ++trial) {
++            std::vector<float> l(static_cast<std::size_t>(k_rows) * k_vocab);
++            for (int r = 0; r < k_rows; ++r) {
++                float* row = l.data() + static_cast<std::size_t>(r) * k_vocab;
++                for (int v = 0; v < k_vocab; ++v) {
++                    float x = static_cast<float>(4.0 * rng.normal());
++                    if (r % 4 == 1) x = std::round(x);                        // many ties
++                    if (r % 4 == 2 && v % 30011 != 17) x = -k_inf;            // nine tokens left
++                    if (r % 4 == 3) x = rng.next() % 5000 == 0 ? 18.25f : x;  // more than k equal maxima
++                    row[v] = x;
++                }
++            }
++            const uint64_t seed = rng.next();
++            const uint64_t position = rng.next() % 200000;
++            DeviceArray<float> dl(l);
++            DeviceArray<int32_t> out(k_rows);
++            head::race_sample(dl.get(), k_rows, k_vocab, k_vocab, p, seed, position, out.get(), ws,
++                              ctx.stream.get());
++            ctx.sync();
++            const auto got = out.download();
++            const bool short_list = p.top_k >= 1 && p.top_k <= 64;
++            for (int r = 0; r < k_rows; ++r) {
++                const float* row = l.data() + static_cast<std::size_t>(r) * k_vocab;
++                std::vector<int32_t> ids;
++                for (int v = 0; v < k_vocab; ++v) {
++                    if (row[v] > -k_inf) ids.push_back(v);
++                }
++                std::stable_sort(ids.begin(), ids.end(),
++                                 [&](int32_t a, int32_t b) { return row[a] > row[b]; });
++                // The long top-k keeps every token tied with the k-th, as the CDF sampler does.
++                std::size_t k = ids.size();
++                if (p.top_k > 0 && k > static_cast<std::size_t>(p.top_k)) {
++                    k = static_cast<std::size_t>(p.top_k);
++                    while (!short_list && k < ids.size() && row[ids[k]] == row[ids[k - 1]]) ++k;
++                }
++                ids.resize(k);
++                std::vector<float> vals(k), probs(k, 1.0f);
++                for (std::size_t i = 0; i < k; ++i) vals[i] = row[ids[i]];
++                const int n = static_cast<int>(k);
++                if (short_list) {
++                    ze::sorted_topk_probs(vals.data(), n, p.temperature, p.top_p, p.min_p, probs.data());
++                }
++                const uint64_t at = position + static_cast<uint64_t>(r);
++                if (got[r] == host_pick(ids.data(), vals.data(), probs.data(), n, p.temperature, seed, at)) {
++                    continue;
++                }
++                if (short_list && edge_distance(vals.data(), n, p) <= k_edge) ++edge;
++                else ++wrong;
++            }
++            // Same rows through the top-k path: must agree with no exception.
++            if (short_list) {
++                std::vector<int32_t> ids;
++                std::vector<float> vals;
++                std::vector<int> rows;
++                for (int r = 0; r < k_rows; ++r) {
++                    if (r % 4 == 2 && p.top_k > 9) continue;
++                    const float* row = l.data() + static_cast<std::size_t>(r) * k_vocab;
++                    std::vector<int32_t> all(k_vocab);
++                    std::iota(all.begin(), all.end(), 0);
++                    std::partial_sort(all.begin(), all.begin() + p.top_k, all.end(),
++                                      [&](int32_t a, int32_t b) {
++                                          return row[a] > row[b] || (row[a] == row[b] && a < b);
++                                      });
++                    for (int i = 0; i < p.top_k; ++i) {
++                        ids.push_back(all[i]);
++                        vals.push_back(row[all[i]]);
++                    }
++                    rows.push_back(r);
++                }
++                DeviceArray<int32_t> di(ids), one(rows.size());
++                DeviceArray<float> dv(vals);
++                for (std::size_t i = 0; i < rows.size(); ++i) {
++                    head::race_topk(di.get() + i * p.top_k, dv.get() + i * p.top_k, 1, p.top_k, p, seed,
++                                    position + static_cast<uint64_t>(rows[i]), one.get() + i,
++                                    ctx.stream.get());
++                }
++                ctx.sync();
++                const auto g = one.download();
++                for (std::size_t i = 0; i < rows.size(); ++i) far += g[i] != got[rows[i]];
++            }
++        }
++        const bool pass = wrong == 0 && far == 0;
++        ok &= pass;
++        std::printf("%s full vocabulary T=%.1f k=%d top_p=%.2f min_p=%.2f: wrong %d, differs from top-k "
++                    "path %d, filter edge %d\n",
++                    pass ? "PASS" : "FAIL", static_cast<double>(p.temperature), p.top_k,
++                    static_cast<double>(p.top_p), static_cast<double>(p.min_p), wrong, far, edge);
++    }
++    return ok;
++}
++
++}  // namespace
++
++int main() {
++    if (skip_without_gpu()) return 77;
++    const GpuContext ctx;
++    Rng rng(20261221);
++    bool ok = test_rows(ctx, rng);
++    ok &= test_verify(ctx, rng);
++    ok &= test_full(ctx, rng);
++    std::printf("%s\n", ok ? "PASS" : "FAIL");
++    return ok ? 0 : 1;
++}
