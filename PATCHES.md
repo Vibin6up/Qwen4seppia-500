@@ -121,6 +121,16 @@ With wide verification on and no tree (a grammar or tool-call constraint, logit 
 - **Test:** `tools/copycheck.py --stages tool,tooledit` with wide on against a no-drafter run (`gpu/hf13`). No CPU test: the branch needs CUDA.
 - **Limits:** sampled tool calls, logit bias and `top_k` unset were not exercised.
 
+### [16 · Prompt tokens are uploaded from the prompt](patches/16-prefill-upload.patch)
+
+A prefill chunk of 128 tokens or fewer copied its token ids into one shared page-locked buffer and queued an asynchronous upload from it. A chat request is prefilled in parts (up to the checkpoint split, then the generation prompt) with no wait in between, and nothing guards the buffer. When the first part ends in such a short chunk after at least one full 2,048-token chunk, its upload can still be queued while the second part rewrites the buffer, so the first ids of that chunk would be replaced by the generation-prompt ids, in the key-value state and in the saved checkpoint. The code is the same in the upstream snapshot and in every profile here. The patch removes the shortcut: short chunks upload from the prompt array, as longer chunks always did.
+
+- **Files and functions:** `qwen4/forward.cpp` (prefill pass, token upload for the PLE lookup and for the embedding).
+- **Switches:** none.
+- **Status:** found by code reading in the audit of upstream fixes (ledger UPF-05). Whether the overwrite happens at this machine's timing is under test (`gpu/hf24`); not in the fable series until that run is read.
+- **Test:** the 180 held-out chats, of which 38 are in the exposed window, on the same binary with and without `CUDA_LAUNCH_BLOCKING=1`, and on a build with this patch. No CPU test: the path needs CUDA.
+- **Limits:** the wide-verification pass uses the same buffers but rewrites them only after a round's download has synchronised.
+
 ### [21 · Pinned width readback](patches/21-k-widthpin.patch)
 
 Candidate to shorten the host wait for the chosen tree width.
@@ -256,6 +266,7 @@ Experimental, in no profile; apply on top of the `lab` series. `HF_P_DOWN=tree|p
 | daily | 01 02 03 04 |
 | fable | 01 02 03 04 10 11 12 13 14 15 22 |
 | fable23 | the fable series, then 23 (the width-rule switch under test) |
+| fable16 | 01 02 03 04 10 11 12 13 14 15 16 22 (the fable series with the prompt-upload fix under test) |
 | lab | the fable series, then 21 24 25 26 27 28 29 |
 
 ### Running the fable profile (`tools/serve.py`)
