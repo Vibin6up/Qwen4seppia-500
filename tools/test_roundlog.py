@@ -174,6 +174,22 @@ class RoundLog(unittest.TestCase):
                 self.assertEqual(roundlog.main([str(self.write(*lines)), "--ze-replay"]), code)
             self.assertIn("[ze-replay]", out.getvalue())
 
+    def test_plain_and_greedy_records(self):
+        plain = dist(path="plain", at=1, temperature=0, node_tok=[], node_par=[], node_dep=[], cand=[], q=[])
+        log = rounds(out=[1, 2])
+        path = self.write(("HFDIST", plain), ("HFDIST", dist(path="tree", at=4)),
+                          ("HFDIST", dist(path="other")), ("HFDIST", dist(at="1")), ("HFROUNDS", log))
+        data, bad = roundlog.read(path)
+        self.assertEqual((data["HFDIST"][0], len(data["HFDIST"]), bad), (plain, 2, 2))
+        self.assertEqual(data["HFROUNDS"], [log])
+        r = roundlog.ze_replay([plain])
+        self.assertEqual((r["rounds"], r["race"], r["wrong"], r["hits"]), (0, 0, [], {}))
+        # A sampled one-row step has a draw to check and no drafter list to rank.
+        d = dict(plain, temperature=.8)
+        d["token"] = roundlog.race_scores(d, d["seed"])[0][1]
+        r = roundlog.ze_replay([d])
+        self.assertEqual((r["race"], r["wrong"], r["samples"]), (1, [], 0))
+
     def test_tree_check(self):
         # Two lists are known, the root and its best child. The third node comes from the lists too.
         q = [(16 - i) / 136 for i in range(16)]

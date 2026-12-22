@@ -34,8 +34,11 @@ def valid_rounds(r):
 
 
 def valid_dist(d):
+    # Patch 29 adds "at" (output position of token, 0 is the token after the prefill) and "path", and
+    # logs greedy requests and the one-row path as well.
     n = len(d["node_tok"])
-    return (d["sampler"] in ("cdf", "race") and d["temperature"] > 0 and len(d["id"]) > 0
+    return (d["sampler"] in ("cdf", "race") and d["temperature"] >= 0 and len(d["id"]) > 0
+            and d.get("path", "tree") in ("tree", "plain") and isinstance(d.get("at", 0), int)
             and len(d["id"]) == len(d["logit"]) == len(d["prob"])
             and len(d["node_par"]) == len(d["node_dep"]) == n
             and len(d["cand"]) == len(d["q"]) == 16 * n and all(isinstance(d[k], int) for k in
@@ -196,7 +199,9 @@ def ze_replay(dists, requests=()):
     """Repeat the race picks and ZE trees of the logged rounds, and compare root rankings.
 
     The ranking table uses the logged target and drafter distributions with REPLAY_SEEDS other seeds, so
-    it also works for a log of the CDF law. It covers the first drafted position only."""
+    it also works for a log of the CDF law. It covers the first drafted position only. Greedy records
+    have no draw to repeat and are left out."""
+    dists = [d for d in dists if d["temperature"] > 0]
     out = dict(rounds=len(dists), race=0, wrong=[], near=0, hits={}, samples=0, nodes=0, trees=0, tree_wrong=[])
     hits = collections.Counter()
     ranked = {r["req"]: (r, {i: rows for i, rows, _ in nodes(r)}) for r in requests if r.get("ze_rank")}

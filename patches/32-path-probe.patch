@@ -1,0 +1,242 @@
+--- /dev/null
++++ b/src/core/hfprobe.h
+@@ -0,0 +1,74 @@
++#pragma once
++
++// Experimental switches that put one component of a decode path on the other path's kernel. They exist
++// to find out which component makes the one-row path (--drafter none) and the tree path produce
++// different logits. All are off when unset, and then every kernel choice is the usual one. They are
++// read once per process, an unknown value stops the request, and the active set is printed as "HFPROBE".
++//
++//   HF_P_DOWN=tree    one-row steps run the routed-expert down projection (Q4_K) with the tree rounds'
++//                     kernel: INT8 activations, exact integer dots, float sums
++//   HF_P_DOWN=plain   tree rounds run it with the one-row kernel, once per row: BF16 activations with
++//                     running sums rounded to BF16
++//   HF_P_DOWN=mma     both run the BF16 tensor-core kernel: BF16 activations, float sums. It is closer
++//                     to exact arithmetic than the other two, and slower or faster is not known
++//   HF_P_UP=tree      one-row steps run the expert gate/up projection with the multi-row kernel. Same
++//                     INT8 arithmetic, another order of the float sum
++//   HF_P_UP=plain     tree rounds run it with the one-row kernel, once per row
++//   HF_P_ATTN=tree    one-row steps run dense attention (no block selection) with the multi-row kernel.
++//                     Another grouping of the tokens in the online softmax
++//   HF_P_NATIVE=tree  one-row steps run native BF16, INT8 and FP8 matrices (PLE key and value, indexer)
++//                     with the tensor-core kernel. Another order of the float sum
++//
++// All four on "tree" should make a one-row step reproduce the root row of a tree round bit for bit, as
++// long as the context is below 505 tokens. Beyond that the attention split depends on the row count.
++// No CUDA types here.
++
++#include <cstdio>
++#include <cstdlib>
++#include <initializer_list>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++
++namespace seppia::hfprobe {
++
++enum class Use { usual, tree, plain, mma };
++
++struct Probes {
++    Use down = Use::usual, up = Use::usual, attn = Use::usual, native = Use::usual;
++};
++
++// get(name) returns the value of a variable, empty when it is unset.
++template <class Get>
++Probes parse(Get&& get) {
++    const auto choose = [&](const char* name, std::initializer_list<Use> allowed) {
++        const std::string_view v = get(name);
++        if (v.empty()) return Use::usual;
++        for (const Use u : allowed) {
++            if (v == (u == Use::tree ? "tree" : u == Use::plain ? "plain" : "mma")) return u;
++        }
++        throw std::runtime_error(std::string(name) + "=" + std::string(v) + ": unknown value");
++    };
++    return {choose("HF_P_DOWN", {Use::tree, Use::plain, Use::mma}),
++            choose("HF_P_UP", {Use::tree, Use::plain}), choose("HF_P_ATTN", {Use::tree}),
++            choose("HF_P_NATIVE", {Use::tree})};
++}
++
++inline const Probes& probes() {
++    static const Probes p = [] {
++        const Probes q = parse([](const char* name) {
++            const char* v = std::getenv(name);
++            return std::string_view(v != nullptr ? v : "");
++        });
++        if (q.down != Use::usual || q.up != Use::usual || q.attn != Use::usual || q.native != Use::usual) {
++            static constexpr const char* k_names[] = {"usual", "tree", "plain", "mma"};
++            std::fprintf(stderr, "HFPROBE down=%s up=%s attn=%s native=%s\n",
++                         k_names[static_cast<int>(q.down)], k_names[static_cast<int>(q.up)],
++                         k_names[static_cast<int>(q.attn)], k_names[static_cast<int>(q.native)]);
++        }
++        return q;
++    }();
++    return p;
++}
++
++}  // namespace seppia::hfprobe
+--- a/src/kernels/attn/gqa_decode.cu
++++ b/src/kernels/attn/gqa_decode.cu
+@@ -1,4 +1,5 @@
+ #include "kernels/attn/gqa_common.cuh"
++#include "core/hfprobe.h"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -2224,7 +2225,8 @@
+ 
+     const int scalar_cutoff = kv::is_sealed(args.format) ? 256 : 128;
+     const bool use_tc_dense_m =
+-        (guaranteed_dense && args.m >= 2 && (args.pos_dev != nullptr || eff_keys > scalar_cutoff));
++        (guaranteed_dense && (args.m >= 2 || hfprobe::probes().attn == hfprobe::Use::tree) &&
++         (args.pos_dev != nullptr || eff_keys > scalar_cutoff));
+     const bool use_tc_split =
+         (!use_tc_dense_m && (args.pos_dev != nullptr || eff_keys > scalar_cutoff));
+ 
+--- a/src/kernels/dense/gemv.cu
++++ b/src/kernels/dense/gemv.cu
+@@ -1,5 +1,6 @@
+ #include "kernels/common/topk.cuh"
+ #include "kernels/dense/reduce.cuh"
++#include "core/hfprobe.h"
+ #include "core/memory.h"
+ #include "kernels/dense/s8tc_tiles.cuh"
+ #include "kernels/dense/weight_tile.cuh"
+@@ -2379,7 +2380,7 @@
+         const bool use_tc = (k_f == weights::DenseFormat::int8)
+                                 ? prefer_int8_m1_tc(facts, paths, AllowInt8TcHint)
+                                 : force_tc;
+-        if (use_tc) {
++        if (use_tc || hfprobe::probes().native == hfprobe::Use::tree) {
+             run_mma();
+             return;
+         }
+--- a/src/kernels/moe/down.cu
++++ b/src/kernels/moe/down.cu
+@@ -1,5 +1,6 @@
+ #include "core/cuda_check.h"
+ #include "core/check.h"
++#include "core/hfprobe.h"
+ #include "kernels/moe/moe_device.cuh"
+ 
+ #include <algorithm>
+@@ -847,7 +848,22 @@
+                          const Workspace& ws, const LaunchPolicy& policy, bool use_tree,
+                          bool enable_pdl, cudaStream_t stream) {
+     const auto* w = static_cast<const uint8_t*>(expert.w2);
+-    if (m == 1) {
++    using hfprobe::Use;
++    const Use probe = kF == ExpertFormat::q4_k ? hfprobe::probes().down : Use::usual;
++    if constexpr (kF == ExpertFormat::q4_k) {
++        if (probe == Use::plain && m > 1 && !use_tree && conv_w == nullptr) {
++            for (int r = 0; r < m; ++r) {
++                const std::size_t slot = static_cast<std::size_t>(r) * k_topk;
++                CUDA_CHECK(pdl_launch(moe_down_q4k_m1_direct_kernel<kH, kI, kE>, dim3(kH / 4),
++                                      dim3(128), 0, stream, enable_pdl, act_bf16 + slot * kI,
++                                      idx + slot, wts + slot, w, conv_w, conv_state,
++                                      out_f32 + static_cast<std::size_t>(r) * kH, conv_hist_f32));
++            }
++            return;
++        }
++    }
++    const bool multi_row_kernel = m >= 4 || probe == Use::tree || probe == Use::mma;
++    if (m == 1 && !multi_row_kernel) {
+         if constexpr (kF == ExpertFormat::q4_k) {
+             CUDA_CHECK(pdl_launch(moe_down_q4k_m1_direct_kernel<kH, kI, kE>, dim3(kH / 4),
+                                   dim3(128), 0, stream, enable_pdl, act_bf16, idx, wts, w, conv_w,
+@@ -862,13 +878,13 @@
+                                   dim3(256), 0, stream, enable_pdl, act_bf16, idx, wts, w, conv_w,
+                                   conv_state, out_f32, conv_hist_f32));
+         }
+-    } else if (m >= 4 && policy.cc >= 80 && is_kquant_fast_format(kF)) {
++    } else if (multi_row_kernel && policy.cc >= 80 && is_kquant_fast_format(kF)) {
+         const int nslots = m * k_topk;
+         const std::size_t total_blks = static_cast<std::size_t>(nslots) * (kI / 32);
+         const std::size_t qs_bytes = math::align_up(total_blks * 8 * sizeof(uint32_t), 256u);
+         const std::size_t ds_bytes = total_blks * sizeof(float2);
+         const bool use_s8_sb = (ws.scratch != nullptr && ws.scratch_bytes >= qs_bytes + ds_bytes) &&
+-                               (kF != ExpertFormat::q4_k || policy.cc < 89);
++                               (kF != ExpertFormat::q4_k || policy.cc < 89) && probe != Use::mma;
+         if (use_s8_sb) {
+             auto* q8_qs = static_cast<uint32_t*>(ws.scratch);
+             auto* q8_ds =
+--- a/src/kernels/moe/up.cu
++++ b/src/kernels/moe/up.cu
+@@ -1,5 +1,6 @@
+ #include "core/cuda_check.h"
+ #include "core/check.h"
++#include "core/hfprobe.h"
+ #include "kernels/moe/moe_device.cuh"
+ 
+ #include <algorithm>
+@@ -1155,11 +1156,16 @@
+                     constexpr ExpertFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
+                     constexpr bool k_sp = std::decay_t<decltype(split_c)>::value;
+                     constexpr l2::Evict k_e = std::decay_t<decltype(evict_c)>::value;
+-                    if (m == 1) {
+-                        CUDA_CHECK(pdl_launch(
+-                            moe_up_q8_m1_fast_kernel<kH, kI, k_f, k_sp, k_softcap, k_e>,
+-                            dim3(kI / 16, k_topk), dim3(256), 0, stream, enable_pdl, x_bf16, idx, w,
+-                            out_bf16));
++                    const hfprobe::Use probe = hfprobe::probes().up;
++                    if (m == 1 ? probe != hfprobe::Use::tree : probe == hfprobe::Use::plain) {
++                        for (int r = 0; r < m; ++r) {
++                            const std::size_t slot = static_cast<std::size_t>(r) * k_topk;
++                            CUDA_CHECK(pdl_launch(
++                                moe_up_q8_m1_fast_kernel<kH, kI, k_f, k_sp, k_softcap, k_e>,
++                                dim3(kI / 16, k_topk), dim3(256), 0, stream, enable_pdl,
++                                x_bf16 + static_cast<std::size_t>(r) * kH, idx + slot, w,
++                                out_bf16 + slot * kI));
++                        }
+                     } else {
+                         launch_up_q8_multi_cpasync<kH, kI, kExperts, k_f, k_sp, k_softcap, k_e>(
+                             x_bf16, idx, w, m, policy, enable_pdl, out_bf16, stream);
+--- a/tests/cpu/hftrace.cpp
++++ b/tests/cpu/hftrace.cpp
+@@ -1,3 +1,4 @@
++#include "core/hfprobe.h"
+ #include "core/hftrace.h"
+ #include "test_support.h"
+ 
+@@ -219,6 +220,33 @@
+     }
+ }
+ 
++void test_probes() {
++    using hfprobe::Use;
++    const auto probes = [](const std::map<std::string, std::string>& env) {
++        return hfprobe::parse([&](const char* name) {
++            const auto it = env.find(name);
++            return it == env.end() ? std::string_view{} : std::string_view(it->second);
++        });
++    };
++    const hfprobe::Probes off = probes({});
++    SEPPIA_TEST_CHECK(off.down == Use::usual && off.up == Use::usual);
++    SEPPIA_TEST_CHECK(off.attn == Use::usual && off.native == Use::usual);
++    const hfprobe::Probes on = probes({{"HF_P_DOWN", "mma"}, {"HF_P_UP", "plain"}, {"HF_P_ATTN", "tree"}});
++    SEPPIA_TEST_CHECK(on.down == Use::mma && on.up == Use::plain);
++    SEPPIA_TEST_CHECK(on.attn == Use::tree && on.native == Use::usual);
++    const std::map<std::string, std::string> bad[] = {
++        {{"HF_P_DOWN", "1"}}, {{"HF_P_UP", "mma"}}, {{"HF_P_ATTN", "plain"}}, {{"HF_P_NATIVE", "on"}}};
++    for (const auto& env : bad) {
++        bool refused = false;
++        try {
++            (void)probes(env);
++        } catch (const std::runtime_error&) {
++            refused = true;
++        }
++        SEPPIA_TEST_CHECK(refused);
++    }
++}
++
+ void test_race_log() {
+     const hfze::Switches law = switches({{"HF_SAMPLER", "race"}, {"HF_ZE_RANK", "1"}, {"HF_ROUND_DIST", "1"}});
+     hftrace::RoundLog log(4);
+@@ -319,6 +347,7 @@
+         test_rounds();
+         test_switches();
+         test_race_log();
++        test_probes();
+         test_plain_log();
+         test_request();
+         test_off_by_default();

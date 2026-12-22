@@ -1,0 +1,424 @@
+--- a/src/core/hftrace.h
++++ b/src/core/hftrace.h
+@@ -7,7 +7,11 @@
+ //   HF_ROUNDS=1        one "HFROUNDS {json}" line per request: a record of every verification round
+ //   HF_ROUND_EVENTS=1  implies HF_ROUNDS and adds GPU phase times from CUDA events
+ //   HF_ROUND_DIST=1    implies HF_ROUNDS and adds one "HFDIST {json}" line per tree round of a sampled
+-//                      request: the target's root distribution and the drafter's candidates
++//                      request: the target's root distribution and the drafter's candidates.
++//                      It also covers greedy tree rounds and the one-row path (--drafter none), so the
++//                      logits of both can be compared position by position (tools/pathdiff.py).
++//                      A greedy request then runs the top-k head after its usual argmax head. HFROUNDS
++//                      gains "out", the emitted tokens after the first
+ //
+ // Output goes to stderr. Records are collected in preallocated memory and printed by the scheduler
+ // thread after the request has finished. HFROUNDS holds token ids, so use synthetic prompts only.
+@@ -27,6 +31,7 @@
+ #include <string>
+ #include <string_view>
+ #include <type_traits>
++#include <vector>
+ 
+ namespace seppia::hftrace {
+ 
+@@ -370,6 +375,8 @@
+ static_assert(std::is_trivially_copyable_v<Dist>);
+ inline Dist* g_dist_dev = nullptr;
+ inline Dist* g_dist_host = nullptr;
++// Logits listed for a greedy request. It has no top_k of its own that matters.
++inline constexpr int k_greedy_top = 20;
+ 
+ // Match length and count of the latest wide suffix draft.
+ inline int g_wide_len = 0;
+@@ -424,6 +431,7 @@
+               float min_p, int32_t first_token, const hfze::Switches& law = {}) {
+         law_ = law;
+         n_dist_ = dist_dropped_ = 0;
++        out_.clear();
+         if (law.dist && dist_ == nullptr) dist_.reset(new DistRow[k_dist_capacity]);
+         request_ = request;
+         seed_ = seed;
+@@ -503,18 +511,18 @@
+             r.has_tree = false;
+         }
+     }
+-    // Root distribution of the current round. Call after tree().
+-    void dist(const Dist& d, int32_t first_token) noexcept {
+-        if (dist_ == nullptr) return;
+-        if (n_dist_ >= k_dist_capacity) {
+-            ++dist_dropped_;
+-            return;
+-        }
+-        DistRow& row = dist_[static_cast<std::size_t>(n_dist_++)];
+-        row.round = n_;
+-        row.token = first_token;
+-        row.counter = slot().counter;
+-        row.d = d;
++    // Root distribution of the current round. Call after tree(). at: output position of first_token,
++    // 0 is the token sampled from the prefill logits.
++    void dist(const Dist& d, int32_t first_token, int at) noexcept {
++        add_dist(d, first_token, at, n_, slot().counter, false);
++    }
++    // The same for one step of the one-row path, which has no rounds.
++    void plain_dist(const Dist& d, int32_t token, int at, uint64_t counter) noexcept {
++        add_dist(d, token, at, at - 1, counter, true);
++    }
++    // Tokens as they are emitted after the first one. HF_ROUND_DIST only.
++    void out(const int32_t* tokens, int n) {
++        if (law_.dist) out_.insert(out_.end(), tokens, tokens + n);
+     }
+     void outcome(int emitted, bool terminal) noexcept {
+         Round& r = slot();
+@@ -555,9 +563,25 @@
+   private:
+     struct DistRow {
+         uint64_t counter;
+-        int32_t round, token;
++        int32_t round, token, at;
++        bool plain;
+         Dist d;
+     };
++    void add_dist(const Dist& d, int32_t token, int at, int round, uint64_t counter,
++                  bool plain) noexcept {
++        if (dist_ == nullptr) return;
++        if (n_dist_ >= k_dist_capacity) {
++            ++dist_dropped_;
++            return;
++        }
++        DistRow& row = dist_[static_cast<std::size_t>(n_dist_++)];
++        row.round = round;
++        row.token = token;
++        row.at = at;
++        row.plain = plain;
++        row.counter = counter;
++        row.d = d;
++    }
+     Round& slot() noexcept { return rows_[static_cast<std::size_t>(n_)]; }
+     static int8_t rank_of(const Side& s, int list, int32_t token) noexcept {
+         if (list < 0 || list >= k_nodes - 1) return -1;
+@@ -579,6 +603,7 @@
+     hfze::Switches law_{};
+     std::unique_ptr<DistRow[]> dist_;    // HF_ROUND_DIST only. Pages are touched as rounds arrive
+     int n_dist_ = 0, dist_dropped_ = 0;
++    std::vector<int32_t> out_;
+ };
+ 
+ inline std::string RoundLog::line(std::string_view id, bool events) const {
+@@ -607,7 +632,16 @@
+         field_str(s, "ze_scorer", law_.scorer_ze ? "ze" : "raw");
+     }
+     field_int(s, "width", law_.width);
+-    if (law_.dist) field_int(s, "dist_dropped", dist_dropped_);
++    if (law_.dist) {
++        field_int(s, "dist_dropped", dist_dropped_);
++        put_key(s, "out");
++        s += '[';
++        for (const int32_t t : out_) {
++            if (s.back() != '[') s += ',';
++            put_int(s, t);
++        }
++        s += ']';
++    }
+ 
+     const auto each = [&](std::string_view key, auto&& put) {
+         put_key(s, key);
+@@ -713,6 +747,8 @@
+     put_key(s, "temperature");
+     put_exact(s, temperature_);
+     field_int(s, "token", row.token);    // the target's pick at the root
++    field_int(s, "at", row.at);
++    field_str(s, "path", row.plain ? "plain" : "tree");
+     const auto list = [&](std::string_view key, int n, auto&& put) {
+         put_key(s, key);
+         s += '[';
+--- a/src/core/hfze.h
++++ b/src/core/hfze.h
+@@ -12,7 +12,8 @@
+ //   HF_ZE_SCORER=raw|ze         inputs of the 4-or-8-row rule: today's path masses, or Phi path scores
+ //   HF_WIDTH=4|8                fixed number of verified rows for sampled tree rounds. Unset: adaptive
+ //   HF_ROUND_DIST=1             implies HF_ROUNDS and prints HFDIST lines: the target's root
+-//                               distribution and the drafter's candidates for each tree round
++//                               distribution and the drafter's candidates for each tree round, and
++//                               the same distribution for each step of the one-row path
+ // No CUDA types here.
+ 
+ #include <charconv>
+--- a/src/models/qwen4/forward.cpp
++++ b/src/models/qwen4/forward.cpp
+@@ -1936,6 +1936,18 @@
+                                             : nn::Tensor<const __nv_bfloat16>{},
+                               nullptr, hc_q8_valid, false, head_taps, num_taps_, last_slot,
+                               dummy_q8);
++    if (head_mode == HeadMode::argmax_topk) {
++        auto sc = c.scope();
++        auto ws = c.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
++            m, weights_->lm_head.cols, model_.vocab_size, pruned_top_k));
++        if (!c.is_measuring()) {
++            kernels::dense::s8tc_q6k_topk(final_h.data, m, weights_->lm_head, model_.vocab_size,
++                                          pruned_top_k, state_->dev_topk_ids, state_->dev_topk_vals,
++                                          ws.data, ws.bytes, cfg_.facts,
++                                          cfg_.profile.precision.paths, c.stream);
++        }
++        head_mode = HeadMode::pruned_argmax;    // the token still comes from the usual head
++    }
+     if (head_mode == HeadMode::pruned_argmax &&
+         kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, 1)) {
+         auto sc = c.scope();
+@@ -2011,7 +2023,10 @@
+ 
+     if (use_graph) {
+         const GraphKey key{m, record_snapshots, sparse_qsa, head_mode,
+-                           head_mode == HeadMode::pruned_topk ? pruned_top_k : 0, is_tree};
++                           head_mode == HeadMode::pruned_topk || head_mode == HeadMode::argmax_topk
++                               ? pruned_top_k
++                               : 0,
++                           is_tree};
+         const auto r = model::capture_or_replay(graphs_, key, stream_.get(), [&] {
+             nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
+                                       state_->decode_scratch.capacity_bytes(), stream_.get());
+--- a/src/models/qwen4/internal.h
++++ b/src/models/qwen4/internal.h
+@@ -168,6 +168,7 @@
+     full_logits = 0,
+     pruned_argmax = 1,
+     pruned_topk = 2,
++    argmax_topk = 3,    // pruned_argmax plus the top-k list. HF_ROUND_DIST on greedy requests only
+ };
+ 
+ struct GraphKey {
+--- a/src/models/qwen4/spec.cpp
++++ b/src/models/qwen4/spec.cpp
+@@ -63,6 +63,18 @@
+     return pick();
+ }
+ 
++// HF_ROUND_DIST: copy the top-k list of row 0 to hftrace::g_dist_host. Complete after the next sync.
++// Greedy requests list the softmax of the top-k logits at temperature 1.
++void record_dist(const State& st, int top_k, kernels::head::SamplingParams p, Stream stream) {
++    if (p.temperature <= 0.0f) {
++        p.temperature = p.top_p = 1.0f;
++        p.min_p = 0.0f;
++    }
++    kernels::head::record_root(st.dev_topk_ids, st.dev_topk_vals, top_k, p, hftrace::g_dist_dev, stream);
++    CUDA_CHECK(cudaMemcpyAsync(hftrace::g_dist_host, hftrace::g_dist_dev, sizeof(hftrace::Dist),
++                               cudaMemcpyDeviceToHost, stream));
++}
++
+ // HF_ROUND_EVENTS: CUDA events around the GPU phases of a round. Three sets rotate. A set is read one
+ // round late, while the host would wait for the GPU anyway, so all its events have completed.
+ class RoundMarks {
+@@ -467,6 +479,20 @@
+     int pos = start_pos;
+     stats.finish = FinishReason::length;
+ 
++    // Null unless HF_ROUND_DIST is set and this request uses a head with a top-k list.
++    hftrace::RoundLog* const dist_log =
++        hfze::switches().dist &&
++                (supports_fast_topk ||
++                 (supports_fast_greedy && kernels::dense::supports_s8tc_q6k_topk(
++                                              weights_->lm_head, 1, hftrace::k_greedy_top)))
++            ? hftrace::round_log()
++            : nullptr;
++    if (dist_log != nullptr && hftrace::g_dist_dev == nullptr) {
++        CUDA_CHECK(cudaMalloc(&hftrace::g_dist_dev, sizeof(hftrace::Dist)));
++        CUDA_CHECK(cudaMallocHost(&hftrace::g_dist_host, sizeof(hftrace::Dist)));
++        CUDA_CHECK(cudaMemset(hftrace::g_dist_dev, 0, sizeof(hftrace::Dist)));
++    }
++
+     int32_t next_tok_pruned = -1;
+     bool have_pruned_tok = false;
+     for (int step = 0; step < max_new_tokens; ++step) {
+@@ -484,6 +510,15 @@
+         modifier.commit(std::span<const int32_t>(&tok, 1), stream_.get());
+         ++stats.generated_tokens;
+         ++stats.rounds;
++        if (dist_log != nullptr) {
++            if (step == 0) {
++                dist_log->open(hftrace::g_request, rng.seed, sampler.params.temperature,
++                               sampler.params.top_k, sampler.params.top_p, sampler.params.min_p, tok,
++                               hfze::switches());
++            } else {
++                dist_log->out(&tok, 1);
++            }
++        }
+ 
+         if (on_tokens) {
+             const std::array<int32_t, 1> emitted{tok};
+@@ -511,22 +546,37 @@
+             }
+             const std::array<int32_t, 1> tok_arr{tok};
+             set_inputs(tok_arr, pos);
++            uint64_t drawn_at = 0;
+             if (supports_fast_greedy) {
+-                (void)run_decode_impl(1, true, false, HeadMode::pruned_argmax, 0);
++                (void)run_decode_impl(
++                    1, true, false,
++                    dist_log != nullptr ? HeadMode::argmax_topk : HeadMode::pruned_argmax,
++                    dist_log != nullptr ? hftrace::k_greedy_top : 0);
+             } else {
+                 (void)run_decode_impl(1, true, false, HeadMode::pruned_topk,
+                                       sampler.params.top_k);
+                 if (race_law()) rng.counter = static_cast<uint64_t>(step + 1);
++                drawn_at = rng.counter;
+                 sample_topk_rows(state_->dev_topk_ids, state_->dev_topk_vals, 1, sampler.params, rng,
+                                  state_->dev_argmax, stream_.get());
+             }
+             state_->token_history.push_back(tok);
+             state_->cur_pos = pos + 1;
++            if (dist_log != nullptr) {
++                record_dist(*state_,
++                            supports_fast_greedy ? hftrace::k_greedy_top : sampler.params.top_k,
++                            sampler.params, stream_.get());
++            }
+             CUDA_CHECK(cudaMemcpyAsync(state_->host_out_token_pinned, state_->dev_argmax,
+                                        sizeof(int32_t), cudaMemcpyDeviceToHost, stream_.get()));
+             cuda::sync_download(stream_.get());
+             next_tok_pruned = *state_->host_out_token_pinned;
+             have_pruned_tok = true;
++            if (dist_log != nullptr) {
++                std::fill(std::begin(hftrace::g_dist_host->expanded),
++                          std::end(hftrace::g_dist_host->expanded), int8_t{0});    // no draft tree
++                dist_log->plain_dist(*hftrace::g_dist_host, next_tok_pruned, step + 1, drawn_at);
++            }
+         } else {
+             logits = decode_logits(tok, pos);
+         }
+@@ -695,6 +745,11 @@
+         rl->open(hftrace::g_request, rng.seed, sampler.params.temperature, sampler.params.top_k,
+                  sampler.params.top_p, sampler.params.min_p, anchor, hfze::switches());
+     }
++    // HF_ROUND_DIST on a greedy request.
++    const bool greedy_dist =
++        hfze::switches().dist && supports_fast_greedy &&
++        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, k_max_decode_m,
++                                               hftrace::k_greedy_top);
+     if (marks != nullptr) {
+         marks->open();
+         marks->mark(RoundMarks::draft_begin, stream_.get());
+@@ -837,14 +892,20 @@
+                 }
+             }
+             if (use_fast_greedy) {
+-                (void)run_decode_impl(width19, true, true, HeadMode::pruned_argmax, 0,
+-                                      tree_spec_dev);
++                (void)run_decode_impl(width19, true, true,
++                                      greedy_dist ? HeadMode::argmax_topk : HeadMode::pruned_argmax,
++                                      greedy_dist ? hftrace::k_greedy_top : 0, tree_spec_dev);
+                 if constexpr (k_log) {
+                     if (marks != nullptr) marks->mark(RoundMarks::verify_end, stream_.get());
+                 }
+                 kernels::head::verify_accept_tree_greedy(
+                     state_->dev_argmax, tree_spec_dev, state_->dev_accept, state_->dev_tree_commit,
+                     emitted_dev, stream_.get());
++                if constexpr (k_log) {
++                    if (greedy_dist && hftrace::g_dist_dev != nullptr) {
++                        record_dist(*state_, hftrace::k_greedy_top, sampler.params, stream_.get());
++                    }
++                }
+             } else {
+                 (void)run_decode_impl(width19, true, true, HeadMode::pruned_topk,
+                                       sampler.params.top_k, tree_spec_dev);
+@@ -858,12 +919,7 @@
+                             state_->dev_tree_commit, emitted_dev, stream_.get());
+                 if constexpr (k_log) {
+                     if (hftrace::g_dist_dev != nullptr) {
+-                        kernels::head::record_root(state_->dev_topk_ids, state_->dev_topk_vals,
+-                                                   sampler.params.top_k, sampler.params,
+-                                                   hftrace::g_dist_dev, stream_.get());
+-                        CUDA_CHECK(cudaMemcpyAsync(hftrace::g_dist_host, hftrace::g_dist_dev,
+-                                                   sizeof(hftrace::Dist), cudaMemcpyDeviceToHost,
+-                                                   stream_.get()));
++                        record_dist(*state_, sampler.params.top_k, sampler.params, stream_.get());
+                     }
+                 }
+             }
+@@ -983,6 +1039,7 @@
+                 const bool hit_ctx = pos >= state_->max_ctx;
+                 if constexpr (k_log) {
+                     rl->outcome(1, hit_cancel || hit_stop || hit_len || hit_ctx);
++                    rl->out(&single_tok, 1);
+                     rl->lap(hftrace::k_host);
+                 }
+                 if (hit_cancel || hit_stop || hit_len || hit_ctx || cancel.is_requested()) {
+@@ -1091,8 +1148,13 @@
+             rl->accept(accepted, next_tok);
+             if (is_tree && hftrace::g_side_host != nullptr) {
+                 rl->tree(*hftrace::g_side_host, !use_fast_greedy);
+-                if (hftrace::g_dist_host != nullptr && !use_fast_greedy) {
+-                    rl->dist(*hftrace::g_dist_host, hftrace::g_side_host->emitted[0]);
++                if (hftrace::g_dist_host != nullptr && (!use_fast_greedy || greedy_dist)) {
++                    if (use_fast_greedy) {    // the drafter records its lists for sampled rounds only
++                        std::fill(std::begin(hftrace::g_dist_host->expanded),
++                                  std::end(hftrace::g_dist_host->expanded), int8_t{0});
++                    }
++                    rl->dist(*hftrace::g_dist_host, hftrace::g_side_host->emitted[0],
++                             static_cast<int>(stats.generated_tokens));
+                 }
+             }
+         }
+@@ -1158,6 +1220,7 @@
+         const bool terminal = hit_cancel || hit_stop || hit_len || hit_ctx;
+         if constexpr (k_log) {
+             rl->outcome(emit_n, terminal);
++            rl->out(emit_span.data(), emit_n);
+             rl->lap(hftrace::k_host);
+         }
+         const int keep_acc = terminal ? std::max(0, emit_n - 1) : keep_round_acc;
+--- a/tests/cpu/hftrace.cpp
++++ b/tests/cpu/hftrace.cpp
+@@ -244,7 +244,8 @@
+         log.shape(hftrace::Kind::tree, 4, 3);
+         log.accept(0, 51);
+         log.tree(s, true);
+-        log.dist(*d, 51);
++        log.dist(*d, 51, 1 + i);
++        log.out(&s.emitted[0], 1);
+         log.outcome(1, i == 1);
+     }
+     log.close();
+@@ -256,11 +257,37 @@
+     SEPPIA_TEST_CHECK(e["round"] == 1 && e["ctr"] == 2 && e["seed"] == 17 && e["token"] == 51);
+     SEPPIA_TEST_CHECK(e["id"] == Json({50, 51, 52}) && e["node_tok"].size() == 2);
+     SEPPIA_TEST_CHECK(e["cand"].size() == 32 && e["q"].size() == 32);
++    SEPPIA_TEST_CHECK(e["at"] == 2 && e["path"] == "tree");
++    SEPPIA_TEST_CHECK(j["out"] == Json({s.emitted[0], s.emitted[0]}));
+     SEPPIA_TEST_CHECK(e["temperature"].get<float>() == 0.8f);
+     for (int i = 0; i < 3; ++i) SEPPIA_TEST_CHECK(e["logit"][i].get<float>() == d->logit[i]);
+     for (int i = 0; i < 32; ++i) SEPPIA_TEST_CHECK(e["q"][i].get<float>() == d->q[i]);
+ }
+ 
++// The one-row path: no rounds, one distribution per step, also for greedy requests.
++void test_plain_log() {
++    hftrace::RoundLog log(4);
++    log.open(4, 17, 0.0f, 20, 1.0f, 0.0f, 100, switches({{"HF_ROUND_DIST", "1"}}));
++    auto d = std::make_unique<hftrace::Dist>();
++    d->top_k = 2;
++    d->id[0] = 50;
++    d->logit[0] = 21.375f;
++    const int32_t tokens[] = {50, 51, 52};
++    for (int i = 0; i < 3; ++i) {
++        log.plain_dist(*d, tokens[i], i + 1, 0);
++        log.out(&tokens[i], 1);
++    }
++    const Json j = parse_line(log.line("r", false), "HFROUNDS");
++    SEPPIA_TEST_CHECK(j["n"] == 0 && j["kind"].empty() && j["first"] == 100 && j["out"] == Json({50, 51, 52}));
++    SEPPIA_TEST_CHECK(log.dist_size() == 3);
++    const Json e = parse_line(log.dist_line(2), "HFDIST");
++    SEPPIA_TEST_CHECK(e["path"] == "plain" && e["at"] == 3 && e["round"] == 2 && e["token"] == 52);
++    SEPPIA_TEST_CHECK(e["id"].size() == 2 && e["node_tok"].empty() && e["cand"].empty());
++    log.open(5, 17, 0.0f, 20, 1.0f, 0.0f, 100);
++    log.out(tokens, 3);
++    SEPPIA_TEST_CHECK(!parse_line(log.line("r", false), "HFROUNDS").contains("out"));
++}
++
+ void test_request() {
+     hftrace::ReqTrace t{};
+     t.recv = 5'000'000'000;
+@@ -292,6 +319,7 @@
+         test_rounds();
+         test_switches();
+         test_race_log();
++        test_plain_log();
+         test_request();
+         test_off_by_default();
+     });
