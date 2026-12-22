@@ -1,0 +1,322 @@
+--- a/engine/src/glimmer15/runner/README.md
++++ b/engine/src/glimmer15/runner/README.md
+@@ -138,6 +138,11 @@
+   soft-capped vocabulary across ranks. Filters are `top_k` (0 to vocabulary
+   size), `min_p` (0 to 1), `top_p` (greater than 0 through 1), in that order.
+   `seed` sets a per-request integer RNG seed.
++- `GLIMMER_SAMPLED_DRAFT=1` in the environment keeps DFlash-2 for positive
++  temperatures (one GPU, GGUF weights). The host samples the verified rows in
++  order with the serial sampler and RNG stream and ends the round at the first
++  token that differs from the draft. IDs equal serial decoding for one seed.
++  `GLIMMER_SAMPLE_TRACE=FILE` appends a hash of every sampled score row.
+ - `stream:true` sends a `{"delta":[...]}` line after the first token and
+   each decode round, followed by the normal final record with all IDs.
+   With `feedback:true` the runner waits for a line containing `next` or
+--- a/engine/src/glimmer15/runner/glimmer_runner.cu
++++ b/engine/src/glimmer15/runner/glimmer_runner.cu
+@@ -249,6 +249,11 @@
+     int id,n,na,split=1,subgroup=8,tile=64,blocks=8;
+     int head_rows=0;
+     bool collect_logits=false;
++    // GLIMMER_SAMPLED_DRAFT: rounds stop after verification, the host samples
++    // the rows, and settle() commits. Pinned copies of one row and the chain.
++    bool sampled=false;
++    float* row_host=nullptr;
++    int* draft_host=nullptr;
+     // Absolute prompt rows, layer-major inside each host page. Global
+     // attention already has linear storage on the device. The two local
+     // rings wrap independently and decode can overwrite both completely.
+@@ -361,7 +366,9 @@
+             cerr<<"\n";
+         }
+     }
+-    ~Rank(){cudaSetDevice(id);clear_trace();cudaStreamDestroy(stream);cudaFreeHost(host);}
++    ~Rank(){cudaSetDevice(id);clear_trace();cudaStreamDestroy(stream);cudaFreeHost(host);
++        if(row_host)cudaFreeHost(row_host);
++        if(draft_host)cudaFreeHost(draft_host);}
+     Rank(Mesh& mesh,int i,const Weights& wt,const Weights& dr,int capacity):id(i),n(mesh.nr),na(mesh.na){
+         use();CU(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+         CU(cudaHostAlloc(&host,sizeof(*host),cudaHostAllocDefault));
+@@ -813,12 +820,31 @@
+                 skip_head=true;engine->shadow(16,stream);skip_head=false;
+                 teacher_ids<<<1,16,0,stream>>>(state,prompt,buf->target);
+             }else CU(verify(this,state,buf->ids,buf->target,w.taps,stream));
++            if(sampled){
++                // The GGUF head leaves the raw scores of all 16 rows in logits.
++                // Apply the kernel that serial decoding applies to its one row.
++                softcap<<<(16*V+255)/256,256,0,stream>>>(logits,16*V);
++                CU(cudaGetLastError());
++                CU(cudaMemcpyAsync(draft_host,buf->ids,sizeof(buf->ids),cudaMemcpyDeviceToHost,stream));
++                mark("end");
++                return;
++            }
+             d::commit(state,buf->ids,buf->target,out,stream);
+             CU(publish(this,state,stream));
+         }
+         CU(cudaGetLastError());
+         CU(cudaMemcpyAsync(host,out,sizeof(*out),cudaMemcpyDeviceToHost,stream));
+         mark("end");
++    }
++    // Commit a sampled round with the greedy commit kernel. It reads target up
++    // to the first token that differs from its guess.
++    void settle(const int* target){
++        use();
++        CU(cudaMemcpyAsync(buf->target,target,sizeof(buf->target),cudaMemcpyHostToDevice,stream));
++        d::commit(state,buf->ids,buf->target,out,stream);
++        CU(publish(this,state,stream));
++        CU(cudaMemcpyAsync(host,out,sizeof(*out),cudaMemcpyDeviceToHost,stream));
++        CU(cudaStreamSynchronize(stream));
+     }
+     void reset(const vector<int>& ids,int tokens,string precision,string wire_name,int cached=0){
+         use();
+@@ -972,6 +998,9 @@
+         const bool drafts=ranks[0]->cache!=nullptr;
+         bool sampling=resident&&options->temperature>0;
+         const char* audit=resident?getenv("GLIMMER_STDIO_LOGITS"):nullptr;
++        const bool sampled=sampling&&test.mode=="graph";
++        require(!sampled||(mesh.nr==1&&drafts&&ranks[0]->head.l.ggml),"sampled drafts need one GPU and GGUF weights");
++        const char* rows_path=sampling?getenv("GLIMMER_SAMPLE_TRACE"):nullptr;
+         int cached=0;
+         if(resident&&options->reuse){
+             int limit=std::min(previous.size(),test.ids.size()-1);
+@@ -1014,6 +1043,11 @@
+         double origin=now();
+         each([&](Rank& r){
+             r.collect_logits=sampling||audit;
++            r.sampled=sampled;
++            if(sampled&&!r.row_host){
++                CU(cudaHostAlloc(&r.row_host,V*sizeof(float),cudaHostAllocDefault));
++                CU(cudaHostAlloc(&r.draft_host,sizeof(r.buf->ids),cudaHostAllocDefault));
++            }
+             r.reset(input,test.tokens,test.precision,test.wire,cached);
+             r.image_mem.reset();
+             r.image=nullptr;
+@@ -1146,6 +1180,25 @@
+             }
+             f.close();require(f.good(),"prefill output");
+         }
++        // Diagnostic: one hash of the full score row per sampled token, to
++        // compare the bits of serial and drafted rows.
++        std::ofstream rows_file;
++        if(rows_path){
++            rows_file.open(rows_path,std::ios::app);
++            rows_file<<"request\n";
++        }
++        int sampled_rows=0;
++        auto note=[&](const float* x){
++            if(!rows_path)return;
++            uint64_t h=14695981039346656037ull;
++            for(int i=0;i<V;i++){
++                uint32_t bits;
++                std::memcpy(&bits,x+i,4);
++                h=(h^bits)*1099511628211ull;
++            }
++            rows_file<<sampled_rows++<<" "<<std::hex<<h<<std::dec<<"\n";
++            require(rows_file.good(),"sample trace output");
++        };
+         vector<float> scores;
+         auto select=[&](int row,int greedy_id){
+             if(!sampling&&!(audit&&scores.empty()))return greedy_id;
+@@ -1161,6 +1214,7 @@
+                 require(f.good(),"logit output");
+             }
+             if(!sampling)return greedy_id;
++            note(scores.data());
+             int selected=options->sample(scores);
+             each([&](Rank& r){
+                 CU(cudaMemcpyAsync(&r.state->anchor,&selected,sizeof(int),cudaMemcpyHostToDevice,r.stream));
+@@ -1179,6 +1233,7 @@
+         };
+         first=select(std::min(16,last)-1,first);
+         vector<int> ids{first};int rounds=0;
++        double sample_s=0;
+         bool proceed=emit(&first,1);
+         while(proceed&&int(ids.size())<test.tokens&&ids.back()!=200001&&ids.back()!=200008){
+             int need=p+int(ids.size())-1+(serial?1:16);
+@@ -1203,6 +1258,21 @@
+                 dump(trace,r.buf,1);
+                 trace.close();
+             }
++            if(sampled){
++                auto& r=*ranks[0];
++                double from=now();
++                int target[d::M];
++                std::fill_n(target,int(d::M),-1);
++                int count=accept_sampled(*options,r.draft_host,d::M,test.tokens-int(ids.size()),V,[&](int i){
++                    CU(cudaMemcpy(r.row_host,r.logits+size_t(i)*V,V*sizeof(float),cudaMemcpyDeviceToHost));
++                    note(r.row_host);
++                    return r.row_host;
++                },target);
++                r.settle(target);
++                require(r.host->count==count&&std::equal(target,target+count,r.host->emitted_ids),
++                        "sampled commit mismatch");
++                sample_s+=now()-from;
++            }
+             if(!ranks[0]->trace.empty())ranks[0]->stages();
+             auto& a=*ranks[0]->host;
+             for(auto& r:ranks){
+@@ -1210,7 +1280,7 @@
+                 require(a.count>0&&a.count<=16&&a.count==b.count&&a.pos==b.pos&&
+                        std::equal(a.emitted_ids,a.emitted_ids+a.count,b.emitted_ids),"TP result mismatch");
+             }
+-            if(sampling)a.emitted_ids[0]=select(0,a.emitted_ids[0]);
++            if(sampling&&serial)a.emitted_ids[0]=select(0,a.emitted_ids[0]);
+             ids.insert(ids.end(),a.emitted_ids,a.emitted_ids+a.count);
+             proceed=emit(a.emitted_ids,a.count);
+             ++rounds;if(!sampling&&a.stop_flag)break;
+@@ -1229,7 +1299,9 @@
+             <<"\",\"wire\":\""<<test.wire<<"\",\"prompt\":\""<<std::filesystem::path(test.path).filename().string()
+             <<"\",\"n\":"<<p<<",\"cached_tokens\":"<<cached<<",\"draft_tp\":"<<ranks[0]->dp<<",\"prefill\":"<<batch<<",\"pp_s\":"<<(started-begin)<<",\"setup_s\":"<<(begin-origin)<<",\"wall_s\":"<<(end-origin)<<",\"seconds\":"<<sec
+             <<",\"tok_s\":"<<(sec>0?(ids.size()-1)/sec:0)<<",\"rounds\":"<<rounds<<",\"tau\":"<<double(ids.size()-1)/std::max(rounds,1)
+-            <<",\"ms\":"<<sec*1000/std::max(rounds,1)<<",\"ids\":[";
++            <<",\"ms\":"<<sec*1000/std::max(rounds,1);
++        if(sampled)cout<<",\"sampled_draft\":true,\"sample_s\":"<<sample_s;
++        cout<<",\"ids\":[";
+         for(size_t i=0;i<ids.size();++i)cout<<(i?",":"")<<ids[i];
+         cout<<"]}"<<std::endl;
+     }
+@@ -1361,6 +1433,12 @@
+             fit_memory(wt,dr,serve?devices:0,serve?capacity:cap,tests,budget);
+ #endif
+         if(serve){
++            bool sampled_draft=env("GLIMMER_SAMPLED_DRAFT",0)!=0;
++            if(sampled_draft&&(no_draft||devices!=1||gguf_path.empty())){
++                cerr<<"GLIMMER_SAMPLED_DRAFT needs one GPU, GGUF weights and a draft; sampling stays serial\n";
++                sampled_draft=false;
++            }
++            if(sampled_draft)cerr<<"sampled requests keep the draft\n";
+             Session session(devices,false,wt,dr,capacity);
+             cout<<"{\"ready\":true,\"capacity\":"<<capacity<<"}"<<std::endl;
+             string line;
+@@ -1381,7 +1459,7 @@
+                     cout<<"{\"image_bytes\":"<<bytes<<"}"<<std::endl;
+                     if(!std::cin.read(reinterpret_cast<char*>(options.image.data()),bytes))break;
+                 }
+-                if(options.temperature>0||no_draft)request.mode="serial";
++                if((options.temperature>0&&!sampled_draft)||no_draft)request.mode="serial";
+                 session.run(request,&options);
+             }
+             return 0;
+--- a/engine/src/glimmer15/runner/request.cpp
++++ b/engine/src/glimmer15/runner/request.cpp
+@@ -2,6 +2,7 @@
+ #include <nlohmann/json.hpp>
+ #include <algorithm>
+ #include <cmath>
++#include <cstring>
+ #include <numeric>
+ 
+ namespace glimmer {
+@@ -80,4 +81,84 @@
+     double draw=std::uniform_real_distribution<double>(0,*end)(rng);
+     return ids[std::upper_bound(cdf.begin(),end,draw)-cdf.begin()];
+ }
++
++// sample() for top_k=0 and top_p<1. A stable radix sort gives its order: higher
++// scores first, then smaller IDs. The sums run over the same terms in turn.
++static int sample_sorted(Options& o,const float* x,int vocab){
++    std::vector<int> ids(vocab),next(vocab);
++    std::vector<uint32_t> key(vocab);
++    const double peak=*std::max_element(x,x+vocab);
++    const double cutoff=o.min_p>0?peak+o.temperature*std::log(o.min_p):0;
++    int n=0;
++    for(int i=0;i<vocab;i++){
++        if(o.min_p>0&&x[i]<cutoff)continue;
++        float v=x[i]+0.f; // one zero
++        uint32_t u;
++        std::memcpy(&u,&v,4);
++        key[i]=u>>31?u:0x7fffffffu-u;
++        ids[n++]=i;
++    }
++    for(int shift=0;shift<32;shift+=11){
++        int at[2049]={};
++        for(int i=0;i<n;i++)at[(key[ids[i]]>>shift&2047)+1]++;
++        for(int i=0;i<2048;i++)at[i+1]+=at[i];
++        for(int i=0;i<n;i++)next[at[key[ids[i]]>>shift&2047]++]=ids[i];
++        ids.swap(next);
++    }
++    std::vector<double> cdf(n);
++    double total=0,weight=0;
++    float last=NAN;
++    for(int i=0;i<n;i++){
++        // BF16 heads repeat scores many times.
++        if(x[ids[i]]!=last)weight=std::exp(((last=x[ids[i]])-peak)/o.temperature);
++        cdf[i]=total+=weight;
++    }
++    auto end=std::lower_bound(cdf.begin(),cdf.end(),total*o.top_p);
++    double draw=std::uniform_real_distribution<double>(0,*end)(o.rng);
++    return ids[std::upper_bound(cdf.begin(),end,draw)-cdf.begin()];
+ }
++
++int Options::sample_row(const float* x,int vocab){
++    if(!top_k&&top_p<1)return sample_sorted(*this,x,vocab);
++    // With top_p<1 sample() sorts what top_k keeps, so its sums depend only on
++    // the ordered list of kept scores. With top_p=1 they follow the order that
++    // nth_element leaves behind.
++    if(!top_k||top_k>1024||top_k>=vocab||top_p>=1)return sample({x,x+vocab});
++    auto better=[&](int a,int b){return x[a]==x[b]?a<b:x[a]>x[b];};
++    std::vector<int> best(top_k);
++    std::iota(best.begin(),best.end(),0);
++    std::make_heap(best.begin(),best.end(),better); // worst on top
++    float worst=x[best[0]];
++    auto visit=[&](int i){
++        // An equal score loses to the smaller IDs that are already kept.
++        if(!(x[i]>worst))return;
++        std::pop_heap(best.begin(),best.end(),better);
++        best.back()=i;
++        std::push_heap(best.begin(),best.end(),better);
++        worst=x[best[0]];
++    };
++    int i=top_k;
++    for(;i+64<=vocab;i+=64){
++        int any=0;
++        for(int j=0;j<64;j++)any|=x[i+j]>worst;
++        if(any)for(int j=0;j<64;j++)visit(i+j);
++    }
++    for(;i<vocab;i++)visit(i);
++    std::sort(best.begin(),best.end(),better);
++    std::vector<float> kept;
++    kept.reserve(best.size());
++    for(int id:best)kept.push_back(x[id]);
++    return best[sample(kept)];
++}
++
++int accept_sampled(Options& options,const int* draft,int rows,int remaining,int vocab,
++                   const std::function<const float*(int)>& row,int* target){
++    int count=0;
++    while(count<rows&&count<remaining){
++        int id=options.sample_row(row(count),vocab);
++        target[count++]=id;
++        if(id==200001||id==200008||count==rows||id!=draft[count])break;
++    }
++    return count;
++}
++}
+--- a/engine/src/glimmer15/runner/request.hpp
++++ b/engine/src/glimmer15/runner/request.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ #include <cstdint>
++#include <functional>
+ #include <random>
+ #include <string>
+ #include <vector>
+@@ -12,7 +13,18 @@
+     std::vector<uint16_t> image;
+     std::mt19937_64 rng;
+     int sample(const std::vector<float>& logits);
++    // The same token and the same use of rng as sample(), without partitioning
++    // the whole vocabulary where the filters allow it.
++    int sample_row(const float* logits,int vocab);
+ };
++// Exact sampled verification of one greedy draft chain. draft[0] is the anchor
++// and draft[i+1] the guess after row i. row(i) returns the target scores after
++// draft[0..i]. Samples rows in output order, one draw per token as in serial
++// decoding, and ends at the first token that differs from its guess, a stop
++// token, the last row or the output budget. Fills target[0..count) and returns
++// count >= 1 for remaining >= 1.
++int accept_sampled(Options&,const int* draft,int rows,int remaining,int vocab,
++                   const std::function<const float*(int)>& row,int* target);
+ bool parse_request(const std::string& line,int capacity,int vocab,
+                    std::vector<int>& ids,int& tokens,Options* options=nullptr);
+ }
