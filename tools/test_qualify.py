@@ -386,6 +386,19 @@ class Suites(unittest.TestCase):
         self.assertEqual(sent[0], [body for _, _, body, _ in heldout.schedule(60)])
         self.assertEqual(sent[1], sent[0][::-1])
 
+    def test_held_out_law_override(self):
+        Engine.seen.clear()
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+            heldout.main(["run", str(Path(folder) / "held.jsonl"), "--port", str(self.port), "--count", "60",
+                          "--law", "1.0,64,1.0"])
+        plain = [body for _, _, body, _ in heldout.schedule(60)]
+        self.assertEqual({(b["temperature"], b["top_k"], b["top_p"]) for b in Engine.seen}, {(1.0, 64, 1.0)})
+        self.assertEqual([b["seed"] for b in Engine.seen], [b["seed"] for b in plain])
+        self.assertEqual([b["messages"] for b in Engine.seen], [b["messages"] for b in plain])
+        for bad in ("1.0,64", "0,20,0.9", "1,0,1", "1,20,1.5", "a,b,c"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                heldout.main(["manifest", "--law", bad])
+
     def test_output_inside_git_is_refused(self):
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / ".git").mkdir()

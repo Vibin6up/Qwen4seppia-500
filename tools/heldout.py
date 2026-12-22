@@ -221,8 +221,20 @@ def main(argv=None):
     cli.add_argument("--thinking", action="store_true", help="Same prompts with reasoning on")
     cli.add_argument("--reverse", action="store_true", help="Send the set in reverse order")
     cli.add_argument("--start-at", type=float, help="CLOCK_MONOTONIC second at which the first request is sent")
+    cli.add_argument("--law", help="Sampling law for every request instead of the set's own: temperature,top_k,top_p "
+                                   "(for example 1.0,64,1.0). A different experiment: the request hashes change")
     args = cli.parse_args(argv)
     tasks = schedule(args.count, args.seed, args.thinking, args.model)
+    if args.law:
+        try:
+            temperature, top_k, top_p = args.law.split(",")
+            law = dict(temperature=float(temperature), top_k=int(top_k), top_p=float(top_p))
+        except ValueError:
+            cli.error("--law needs temperature,top_k,top_p")
+        if not (law["temperature"] > 0 and law["top_k"] >= 1 and 0 < law["top_p"] <= 1):
+            cli.error("--law needs temperature > 0, top_k >= 1 and 0 < top_p <= 1")
+        for _, _, body, _ in tasks:
+            body.update(law)
     if overlap(tasks):
         cli.error("A held-out prompt also occurs in prompts.py")
     print(json.dumps(manifest(tasks), indent=1))
