@@ -70,7 +70,7 @@ A history tool call whose arguments string is not a JSON object made every later
 - **Files and functions:** `text/chat.cpp` (`normalize_tool_call`, `StreamParser::step_xml`, `emit_param`, `param_prefix`, `stream_param`), `text/chat.h`, `serve/http.cpp`.
 - **Switches:** none in this patch (patch 12 adds one for streaming). **Not** identical: the former 400 case, SSE chunk boundaries and the socket option differ. Valid history renders byte for byte as before over 20,000 conversations (RB-A). Joined argument text matched the buffered path in 3.2M fuzz cases (RB-B).
 - **Status:** correctness fix (RB-A, RB-B, RB-C).
-- **Test:** CPU `text_robust`, `serve_robust`. GPU check: none; the GPU tool suite is pending (RB-A, RB-B).
+- **Test:** CPU `text_robust`, `serve_robust`. GPU check: the graded tool screens give the same replies and the same failed checks as the published build, except the malformed-history request, which is now answered (`gpu/hf14`, `gpu/hf16`).
 - **Limits:** keeping streaming on by default depends on that suite (RB-B). TCP_NODELAY latency effect unmeasured (RB-C). A client that disconnects mid-argument now holds a partial string (report `robust.md`). Non-string, non-object arguments and nesting deeper than 900 still return 400 (commit 78b8352).
 
 ### [12 · Crash inputs and scorer file check](patches/12-robust2.patch)
@@ -106,7 +106,7 @@ Control-token text inside a message or tool result is encoded as a real control 
   - `HF_CONTENT_MODE`: unset or `legacy` (default, today's token IDs); `block` (control text in data never becomes a control token); `reference` (as `block`, and each segment is tokenized separately).
   - `HF_CONTENT_ASSISTANT`: unset (default, assistant history is not treated as data); `data` (it is). `data` needs `block` or `reference`. Unknown values are rejected.
   - Default token IDs matched the previous build over 20,000 generated conversations (commit 27a26f6; ledger ID not established). The scorer changes apply regardless of the switches, so the build is not identical in failure handling.
-- **Status:** unmeasured. The effect of `block` and `reference` on answer quality has not been measured (commit 27a26f6).
+- **Status:** measured, mixed, not a default (RB-D2). On the injection screen `block` and `reference` pass 20 of 30 checks against 21 for `legacy`: they stop a fake turn (0 of 3 to 3 of 3 in user text) and a tool-call block in user text, and they make `<|endoftext|>` in user text (3 of 3 to 0 of 3) and think tags worse. json, tools and retain screens are unchanged. A plain instruction inside a tool result is followed in every mode.
 - **Test:** CPU `text_content`, `serve_robust` (content group). GPU check: not established.
 - **Review fix (REV2-05):** in `block` and `reference` mode a text part whose `text` is a list could not be marked as data and was rendered unmarked. Such a request is now refused with an error; `legacy` is unchanged. CPU test `text_content` covers it.
 - **Limits (report `robust.md`):** `reference` changes IDs for ordinary prompts, for example tool results ending in a newline. Inkling tool schemas are not protected. It does not apply cleanly together with patch 30. The ledger rows RB-D and TOK-04 predate this patch and read "not fixed".
@@ -140,8 +140,18 @@ Runs the two HyperConnection kernels as one for 4 and 8 rows, so the second one'
 - **Switches:** `HF_K_HCPAIR=1` on; anything else off (default). Unset keeps the two launches. In HF07 all twelve arms, switch on and off, gave 190 of 190 answers identical to the reference (KN-04).
 - **Status:** measured win (KN-04): GPU 0 +0.74% mean (−0.060 ms per round), GPU 1 +0.53% (−0.042 ms), three pairs per card.
 - **Test:** `l0` `kernels_hcpair` (0 of 50 runs differ, both cards, KN-02). GPU check: `gpu/hf04` blocks 05–06, `gpu/hf06`, `gpu/hf07`.
-- **Review fix (REV2-02):** the kernel declared `__restrict__` on its quantised input and on the output it writes for the next step, and the caller passes the same slot for both. The four qualifiers were removed in commit 6346b1e. The measurements above are from the version with the qualifiers; the kernel test and timing of the final version are part of `gpu/hf14`.
+- **Review fix (REV2-02):** the kernel declared `__restrict__` on its quantised input and on the output it writes for the next step, and the caller passes the same slot for both. The four qualifiers were removed in commit 6346b1e. The three-pair measurement above is from the version with the qualifiers (HF07). The final version is bit-exact in its kernel test on both cards and was +0.73% and +0.47% in three pairs per card, measured with wide verification on (CAND-03); with the published narrow flag it has one held-out pair (+0.69%) until `gpu/hf17`.
 - **Limits:** The no-hang argument rests on resource counts, not a CUDA guarantee, and `can_hc_pair` needs at least 72 SMs (report `kernels.md`). The isolated timing is slower than the two launches (KN-02).
+
+### [23 · Width rule with a constant](patches/23-k-w8mass.patch)
+
+The shipped rule takes 8 rows when mass(nodes 4–7) > 0.19 × (1 + mass(nodes 1–3)). Extra rows pay when they return more tokens per millisecond than the session average, and that bar does not depend on the mass of nodes 1–3. With `HF_W8_MASS=x` a sized round takes 8 rows when mass(nodes 4–7) > x.
+
+- **Files and functions:** `models/common/dflash2_kernels.cu` (the width decision of the selector kernel, `policy19`).
+- **Switches:** `HF_W8_MASS`, a number above 0 and below 1; unset keeps the shipped ratio. A malformed value is rejected at the first drafted round, not at startup.
+- **Series:** `fable23` only (the candidate series plus this patch). Not in `lab`: the `lab` series has a second decision site, added by patch 25, that this patch does not change.
+- **Status:** forecast only (WID-01, WID-02): offline on logged rounds, 0.33 gives +0.4 to +0.6% on the 60 chats with an interval that reaches zero at the higher 8-row price, and the text is unchanged because the emitted text does not depend on tree shape. GPU confirm: `gpu/hf17`.
+- **Test:** none on CPU (CUDA only). GPU: `gpu/hf17` (identical answers, tokens per round 2.10 against 2.07 expected).
 
 ### [24 · Expert rows quantised once](patches/24-k-upfix.patch)
 
@@ -209,7 +219,7 @@ Extra blocks of the tree convolution prefetch the recurrent state used by the ne
 Diagnostic for PATH-01: the no-drafter path and the tree path give different text for the same greedy request in about a third of requests. With `HF_ROUND_DIST=1` the plain path and greedy tree rounds now also log the top-k ids and logits of each position. `tools/pathdiff.py PLAIN_LOG TREE_LOG` aligns two logs and reports the logit difference per position.
 
 - **Switches:** none new; extends `HF_ROUND_DIST=1` of patch 25. With it unset, all 7,865 GPU kernels equal those of the build without the patch (report `path.md`).
-- **Status:** diagnostic. Cause by code reading (PATH-02): the routed-expert down projection uses BF16 running sums on the one-row path and INT8 activations with exact sums in tree rounds. GPU bisect: `gpu/hf15`.
+- **Status:** diagnostic. Cause by code reading (PATH-02): the routed-expert down projection uses BF16 running sums on the one-row path and INT8 activations with exact sums in tree rounds. GPU bisect (PATH-04): plain against tree parts in 153 of 193 requests; plain with all four probes of patch 32 on the tree kernels is bit-identical at 6,785 of 6,834 compared positions. Each of the four components alone changes most sampled replies. No arithmetic variant is shown to be the more exact.
 - **Test:** CPU `hftrace` (extended); `tools/test_pathdiff.py`, `tools/test_roundlog.py`.
 
 ### [30 · Faster exact prompt encoder](patches/30-swarm57-prompt-cache.patch)
@@ -245,13 +255,14 @@ Experimental, in no profile; apply on top of the `lab` series. `HF_P_DOWN=tree|p
 | tune28 | 01 02 04 |
 | daily | 01 02 03 04 |
 | fable | 01 02 03 04 10 11 12 13 14 15 22 |
+| fable23 | the fable series, then 23 (the width-rule switch under test) |
 | lab | the fable series, then 21 24 25 26 27 28 29 |
 
 ### Running the fable profile (`tools/serve.py`)
 
-`python3 tools/serve.py fable --gpu GPU-…` starts the candidate with the published flags and one extra environment switch, `HF_K_HCPAIR=1` (patch 22). In this form its answers were identical to the published `daily` build on the 60-chat set (12 of 12 arms) and on the held-out 180-chat set, and it was 0.5–0.7% faster in three mirrored pairs on each of two RTX 3090 cards (CAND-03, CAND-04).
+`python3 tools/serve.py fable --gpu GPU-…` starts the candidate with the published flags and one extra environment switch, `HF_K_HCPAIR=1` (patch 22). With these flags its answers were identical to the published `daily` build on a held-out 180-chat set (180 of 180) and in 219 of 220 comparable requests of the graded screens; the one difference is the malformed tool-history request that patch 11 now answers (CAND-04, CAND-06, REV3-01). Speed: +0.69% in one held-out pair with these flags; +0.73% and +0.47% in three mirrored pairs on each of two RTX 3090 cards with wide verification on (CAND-03), where the 60-chat answers were identical in all six candidate arms. Three pairs per card with the narrow flag on the final binary: `gpu/hf17`.
 
-`--wide` (fable only) leaves out `--draft-tokens 7`, so a suffix match of 15 to 127 tokens is verified in one round. Measured: 1.9 times the speed on copied and lightly edited text, 1.77 times inside tool-call arguments that copy text, 0.88 times when every fourth line of a tool argument changes, no change on chat (WD-07, WD-11, WD-12). All temperature 0 copy, edit and tool-call tests equal the no-drafter reference. It is off by default because replies can differ from the default profile for the same request: 5 of 180 held-out sampled replies, and 3 of about 75 temperature 0 requests of the graded screens, where one more check failed (19 against 18; CAND-04, CAND-05). `serve.py` refuses `--wide` for every other profile: without patches 10 and 15 the same flag change gives wrong text beyond 2,048 tokens of context (WIDE-04).
+`--wide` (fable only) leaves out `--draft-tokens 7`, so a suffix match of 15 to 127 tokens is verified in one round. Measured: 1.9 times the speed on file-copy and file-edit replies (one pair of cards), 1.79–1.83 times inside tool-call arguments that copy text, 0.90–0.91 times when every fourth line of a tool argument changes, no change on chat (WD-07, WD-11, WD-12, REV3-04). On the copy, edit and tool-call sets built for it every temperature 0 reply equals the no-drafter reference apart from one line the model itself gets wrong. It is off by default because replies can differ from the default profile for the same request: 5 of 180 held-out sampled replies, and 5 of 92 temperature 0 requests of the graded screens (two of them tool calls whose argument order changed), where one more check fails repeatably on the default seed (19 against 18); over four seeds the totals are 96 against 93 failed checks (CAND-04, CAND-05, CAND-06). `serve.py` refuses `--wide` for every other profile and for any build whose source lacks patch 15's change: before patch 10 the same flag change gave wrong text beyond 2,048 tokens of context (WIDE-04).
 
 ### Patch number ranges
 

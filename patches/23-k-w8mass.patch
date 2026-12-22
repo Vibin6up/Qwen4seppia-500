@@ -1,0 +1,36 @@
+--- a/src/models/common/dflash2_kernels.cu
++++ b/src/models/common/dflash2_kernels.cu
+@@ -27,6 +27,9 @@
+ #include <cstdlib>
+ static __constant__ float weights22[161],w23[289];
+ static __device__ unsigned char flags19;
++// HF_W8_MASS. Above 0: a sized round takes 8 rows when the mass of nodes 4-7 exceeds this constant.
++// 0 (unset) keeps the Tune28 ratio. Written once in policy19.
++static __device__ float w8mass23=0.f;
+ static __device__ int counts19[5],depth22[4];
+ static __device__ __half* rows23;
+ static __device__ float feat23[64][6],pair23[49][16],gap23[49];
+@@ -176,6 +179,12 @@
+         CUDA_CHECK(cudaMalloc(&dev,2*n));
+         CUDA_CHECK(cudaMemcpy(dev,cpu.get(),2*n,cudaMemcpyHostToDevice));
+         CUDA_CHECK(cudaMemcpyToSymbol(rows23,&dev,sizeof(dev)));
++        if(const char* e=std::getenv("HF_W8_MASS");e&&*e){
++            char* end=nullptr;const float v=std::strtof(e,&end);
++            if(*end||!(v>0.f&&v<1.f))throw std::runtime_error("HF_W8_MASS must be a number above 0 and below 1");
++            CUDA_CHECK(cudaMemcpyToSymbol(w8mass23,&v,sizeof(v)));
++            std::fprintf(stderr,"HF_W8_MASS %.4f: 8 rows when the mass of nodes 4-7 exceeds it\n",v);
++        }
+         ptr=found;
+     }
+     int mode=2;
+@@ -3554,7 +3563,9 @@
+         float small=1.f,extra=0.f;
+         for(int r=1;r<=3;r++)small+=sm_raw_prob[r];
+         for(int r=4;r<8;r++)extra+=sm_raw_prob[r];
+-        sm_pick24=extra>.19f*small?8:4;
++        // Extra rows pay when they return more tokens per millisecond than the session average; that bar
++        // does not depend on the mass of nodes 1-3, which the ratio rule lets raise it.
++        sm_pick24=(w8mass23>0.f?extra>w8mass23:extra>.19f*small)?8:4;
+     }
+     __syncthreads();
+     if(sizing24)width19=sm_pick24;
