@@ -3839,8 +3839,11 @@ class Agent(threading.Thread):
     def ask(self, state, messages):
         """One model reply with its log line. Raises Stop when the task cannot go on."""
         load, args = self.load, self.load.args
-        body = load.body(messages, state["seed"])
-        row = dict(type="request", **state["label"], step=state["steps"], t0=load.now(), rejections=0, backoff_s=0.0,
+        # One seed for every step of a task makes a sampled agent as repeatable as a greedy one: a turn that comes
+        # again in the same state draws the same tokens again. --step-seeds gives each step its own seed.
+        seed = seed_for(state["seed"], "step", state["steps"]) if getattr(args, "step_seeds", False) else state["seed"]
+        body = load.body(messages, seed)
+        row = dict(type="request", **dict(state["label"], seed=seed), step=state["steps"], t0=load.now(), rejections=0, backoff_s=0.0,
                    prompt=None, cached=None, completion=None, ttfb_ms=None, first_content_ms=None, elapsed=0.0,
                    timings=None, finish=None, calls=[], error=None)
         began = time.monotonic()
@@ -4285,6 +4288,8 @@ def run(args):
         raise ValueError("give --duration, --tasks or both, or --only or --bank")
     if args.attempt and not args.temperature:
         raise ValueError("--attempt changes the sampling seed, and at temperature 0 there is no sampling")
+    if args.step_seeds and not args.temperature:
+        raise ValueError("--step-seeds changes the sampling seeds, and at temperature 0 there is no sampling")
     args.jobs = None
     if args.bank:
         import realjobs
@@ -4314,7 +4319,7 @@ def run(args):
                         seed=args.seed, bank_sha=bank_sha(bank(args.seed) if args.jobs is None else args.jobs), bank=args.bank and str(args.bank), kinds=args.kinds, same_order=args.same_order, model=args.model,
                         effort=args.effort, temperature=args.temperature, max_steps=args.max_steps, max_tokens=args.max_tokens,
                         max_context=args.max_context, task_timeout=args.task_timeout, max_retries=args.max_retries,
-                        tool_delay=args.tool_delay, attempt=args.attempt, total_budget=args.total_budget,
+                        tool_delay=args.tool_delay, attempt=args.attempt, step_seeds=args.step_seeds, total_budget=args.total_budget,
                         max_test_timeouts=args.max_test_timeouts, sandboxes=args.sandboxes, limits=dict(LIMITS, wall=WALL),
                         only=args.chosen and dict({k: args.chosen[k] for k in ("source", "sha256", "cut")}, tasks=len(args.chosen["tasks"])),
                         prefix_sha=bench.digest(json.dumps([SYSTEM, TOOLS]).encode()), wall_clock=time.time()))
@@ -4359,6 +4364,9 @@ def main(argv=None):
                      ", or with --bank of " + ",".join(JOB_KINDS) + ". Default: all")
     one.add_argument("--bank", type=Path, metavar="FILE", help="Take the jobs of this file of realjobs.py instead of the generated tasks, each once")
     one.add_argument("--attempt", type=int, default=0, help="Number of this try. Each number samples with other seeds. Tasks and order stay")
+    one.add_argument("--step-seeds", action="store_true",
+                     help="Each step of a task samples with its own seed (from the task's seed and the step number). "
+                          "Default: the task's one seed at every step, as in every run before this option existed")
     one.add_argument("--only", type=Path, metavar="FILE",
                      help="Only the tasks that this ended run did not verify (its result file, or a list from second_opinion.py failures)")
     one.add_argument("--same-order", action="store_true", help="Every port gets the same tasks in the same order")

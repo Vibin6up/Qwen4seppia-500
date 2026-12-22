@@ -387,6 +387,32 @@ class Loads(unittest.TestCase):
         self.assertEqual((seeds[0][0], seeds[1][0]), (seeds[0][1], seeds[1][1]))
         self.assertEqual(len({x for number in seeds for x in seeds[number][0]}), 24)
 
+    def test_step_seeds_give_each_step_its_own_seed(self):
+        runs = []
+        for options in ((), ("--step-seeds",), ("--step-seeds",)):
+            server = self.serve(self.steady)
+            tasks, requests = self.load([server], "--tasks", "8", *options)
+            self.assertEqual(self.rows[0]["step_seeds"], bool(options))
+            self.assertEqual([b["seed"] for b in server.bodies], [r["seed"] for r in requests])      # The row shows the seed that was sent.
+            for t in tasks:
+                mine = [r["seed"] for r in requests if r["order"] == t["order"]]
+                self.assertGreater(len(mine), 1)
+                self.assertEqual(len(set(mine)), len(mine) if options else 1, mine)
+                if not options:
+                    self.assertEqual(set(mine), {t["seed"]})
+            runs.append(([{k: v for k, v in b.items() if k != "seed"} for b in server.bodies], [b["seed"] for b in server.bodies],
+                         [t["seed"] for t in tasks]))
+        self.assertEqual(runs[0][0], runs[1][0])                       # Same tasks, order, text and settings.
+        self.assertEqual(runs[0][2], runs[1][2])                       # The task's own seed stays.
+        self.assertEqual(runs[1][1], runs[2][1])                       # Repeatable.
+        self.assertNotEqual(runs[0][1], runs[1][1])
+        text = io.StringIO()
+        with contextlib.redirect_stderr(text), contextlib.redirect_stdout(text):
+            got = a.main(["run", "--port", "1", "--seed", str(SEED), "--skip-selfcheck", "--tasks", "1",
+                          "--output", str(self.folder / "refused.jsonl"), "--step-seeds", "--temperature", "0"])
+        self.assertEqual(got, 2)
+        self.assertIn("no sampling", text.getvalue())
+
     def test_only_the_failed_tasks_run_again(self):
         def half(server, body, turn):
             part = "careless" if task_of(body).kind in ("fix", "extend") else "solution"
