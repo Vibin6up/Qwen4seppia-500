@@ -9,7 +9,8 @@ on whole banks (`--full`) add the table of both, only one, or neither.
                                    [--more A4.jsonl B4.jsonl ...] [--full A3.jsonl B3.jsonl] [--json]
 
 Files belong together by bank seed, so their order does not matter. The report refuses runs whose banks, budgets or
-tool settings differ, and names the field. Models, reasoning efforts and attempts may differ and are printed.
+tool settings differ, and names the field. Models, reasoning efforts and attempts may differ and are printed. The other
+model may also sample at its own temperature (an engine that drafts only at temperature 0, say); a retry by the first model may not.
 
 A fast model can try several times while a slow one tries once. `--more` takes further attempts of the first model on
 the same failures and adds that comparison: attempts one after another until one passes or the time per task is spent.
@@ -96,7 +97,7 @@ class Run:
 
     @property
     def name(self):
-        return f"{self.model}, effort {self.effort}, attempt {self.attempt}"
+        return f"{self.model}, effort {self.effort}, attempt {self.attempt}, temperature {self.value('temperature')}"
 
     def value(self, field):
         value = self.head.get(field, MISSING)
@@ -107,11 +108,11 @@ class Run:
         return self.head["task_timeout"], self.head.get("total_budget")
 
 
-def compare_settings(first, other):
-    """Refuse `other` when a setting that must agree with `first` does not."""
+def compare_settings(first, other, free=()):
+    """Refuse `other` when a setting that must agree with `first` does not. Fields in `free` may differ."""
     for field in SAME:
         mine, theirs = first.value(field), other.value(field)
-        if mine != theirs:
+        if mine != theirs and field not in free:
             raise Mismatch(f"{field} differs: {mine!r} in {first.path}, {theirs!r} in {other.path}")
     for key in first.tasks.keys() & other.tasks.keys():
         if first.tasks[key]["sha"] != other.tasks[key]["sha"]:
@@ -125,8 +126,8 @@ class Bank:
         self.first, self.retry, self.other, self.full = first, retry, other, full
         self.more = sorted(more, key=lambda run: run.attempt)
         for run in (retry, other, full, *self.more):
-            if run:
-                compare_settings(first, run)
+            if run:      # Only another model may sample differently: its temperature is its own setting, like its template.
+                compare_settings(first, run, ("temperature",) if run.model != first.model else ())
         if first.budget()[1] is not None:
             raise Mismatch(f"total_budget is set in stage 1: {first.path}")
         for run in (other, *self.more):
@@ -194,6 +195,7 @@ def load(first, retry, other, full=(), more=()):
             if not mine:
                 continue
             for field, x, y in (("model", mine.model, theirs.model), ("effort", mine.effort, theirs.effort), ("attempt", mine.attempt, theirs.attempt),
+                                ("temperature", mine.value("temperature"), theirs.value("temperature")),
                                 ("task_timeout and total_budget", mine.budget(), theirs.budget())):
                 if x != y:
                     raise Mismatch(f"{field} differs between banks of the {what} runs: {x!r} in {mine.path}, {y!r} in {theirs.path}")

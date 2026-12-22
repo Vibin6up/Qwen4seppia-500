@@ -88,6 +88,8 @@ class Files(unittest.TestCase):
         self.assertEqual(set(changes), set(s.SAME))
         for field, value in changes.items():
             for place in (1, 2):
+                if (field, place) == ("temperature", 2):     # the other MODEL may sample at its own temperature
+                    continue
                 heads = [{}, {}, {}, {}]
                 heads[place] = {field: value}
                 with self.assertRaisesRegex(s.Mismatch, f"^{field} differs"):
@@ -106,7 +108,14 @@ class Files(unittest.TestCase):
 
     def test_same_model_with_another_effort_is_a_second_try(self):
         got = self.report(heads=({}, {}, dict(model="qwen", effort="high"), {}))
-        self.assertEqual(got["arms"]["other"], "qwen, effort high, attempt 0")
+        self.assertEqual(got["arms"]["other"], "qwen, effort high, attempt 0, temperature 0.6")
+
+    def test_another_model_may_use_its_own_temperature_and_the_same_model_may_not(self):
+        got = self.report(heads=({}, {}, dict(temperature=0), {}))
+        self.assertEqual(got["arms"]["other"], "muse, effort high, attempt 0, temperature 0")
+        self.assertEqual(got["arms"]["retry"], "qwen, effort none, attempt 1, temperature 0.6")
+        with self.assertRaisesRegex(s.Mismatch, "^temperature differs"):       # the first model as "other", sampling differently
+            self.report(heads=({}, {}, dict(model="qwen", effort="high", temperature=0), {}))
 
     def test_refuses_other_task_sets(self):
         with self.assertRaisesRegex(s.Mismatch, r"tasks differ: .* missing \[\(10, 'l-a'\)\]"):
