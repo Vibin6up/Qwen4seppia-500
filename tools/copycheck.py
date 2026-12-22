@@ -188,6 +188,41 @@ def tool_cases(seed=1):
     return out
 
 
+TOOL_EDITS = (60, 150)        # lines in the file: below and above the 2,048-token start of sparse attention
+
+
+def tool_edit_cases(seed=1):
+    """Forced calls of save(text) whose text is a settings file with every fourth value changed.
+
+    Every row repeats a row of the prompt up to its value, so a suffix-matching drafter keeps proposing the
+    old value where the model must write the new one. Each case not streamed and streamed."""
+    out = []
+    for size in TOOL_EDITS:
+        rng = random.Random(f"copycheck-tooledit-{seed}-{size}")
+
+        def value():
+            return f"{rng.choice(WORDS)}-{rng.choice(WORDS)}-{rng.randrange(100):02}"
+
+        lines = [f"setting_{j:04} = {value()}" for j in range(size)]
+        original, changes = "\n".join(lines), []
+        for j in range(2, size, 4):
+            new = value()
+            while lines[j].endswith(" " + new):
+                new = value()
+            lines[j] = f"setting_{j:04} = {new}"
+            changes.append(f"- setting_{j:04} becomes {new}")
+        ask = ("Settings file.\n" + original + "\n\nApply these changes:\n" + "\n".join(changes) +
+               "\n\nThen call the tool save once. Its text must be the complete changed file, every line in "
+               "order, with nothing before or after it.")
+        body = dict(BODY, max_tokens=size * 20 + 200, tools=[SAVE],
+                    tool_choice=dict(type="function", function=dict(name="save")),
+                    messages=[dict(role="user", content=ask)])
+        plain = {k: v for k, v in body.items() if k != "stream_options"}
+        out.append((f"edit{size}-{seed}", dict(plain, stream=False), list(lines)))
+        out.append((f"edit{size}-{seed}-stream", body, list(lines)))
+    return out
+
+
 def tool_row(rec, got):
     """Common row for a streamed or plain tool reply. The answer is the parsed text argument."""
     if "payload" in rec:
@@ -380,7 +415,7 @@ def report(paths, engine_log=None, require_wide=None):
     return arms, bad
 
 
-STAGES = ("cases", "cont", "edit", "short", "ends", "tool")
+STAGES = ("cases", "cont", "edit", "short", "ends", "tool", "tooledit")
 DEFAULT_STAGES = "cases,cont,edit"
 
 
@@ -424,6 +459,10 @@ def run_lap(lap, stages, send):
                 send("ends", name, body, want, lap, grade if name.endswith("-full") else capped_grade)
         elif stage == "tool":
             for name, body, want in tool_cases(*seeds(1)):
+                send("tool", name, body, want, lap)
+        elif stage == "tooledit":
+            # Rows carry the stage "tool": same reply parsing and the same round checks.
+            for name, body, want in tool_edit_cases(*seeds(1)):
                 send("tool", name, body, want, lap)
 
 

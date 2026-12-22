@@ -304,12 +304,30 @@
      const Tokenizer& tok = data->tokenizer;
  
      for (const std::string_view stop : dialect.required_stops) {
-@@ -820,8 +941,13 @@
+@@ -820,8 +941,31 @@
          context["enable_thinking"] = tier_level != "off";
          context["reasoning_effort"] = std::string(tier_level);
      }
 +    const ContentPolicy& content = data_->content;
 +    const bool marked = content.mode != ContentMode::legacy;
++    if (marked) {
++        // Only a string is marked as data. A text part that carries a list would be printed by the
++        // template without a mark, so refuse it here instead of encoding its control tokens as real.
++        for (const Json& m : context["messages"]) {
++            for (const char* key : {"content", "reasoning_content", "reasoning", "thinking"}) {
++                const auto it = m.find(key);
++                if (it == m.end() || !it->is_array()) continue;
++                for (const Json& part : *it) {
++                    if (!part.is_object()) continue;
++                    const auto text = part.find("text");
++                    if (text != part.end() && !text->is_null() && !text->is_string()) {
++                        throw ChatError(
++                            "the 'text' of a content part must be a string when HF_CONTENT_MODE is block or reference");
++                    }
++                }
++            }
++        }
++    }
 +    std::vector<ContentRange> ranges;
 +    if (marked && data_->is_inline_tags()) prepare_inline_content(context);
      try {
@@ -319,7 +337,7 @@
      } catch (const TemplateError& e) {
          throw ChatError(std::string("chat template error: ") + e.what());
      }
-@@ -838,7 +964,14 @@
+@@ -838,7 +982,14 @@
          prompt.prefill_ids = no_thinking_prefill();
          appended_gen_prompt = true;
      }
@@ -807,7 +825,7 @@
  #endif
 --- /dev/null
 +++ b/tests/cpu/text_content.cpp
-@@ -0,0 +1,645 @@
+@@ -0,0 +1,670 @@
 +#include "core/os.h"
 +#include "inkling2_chat_fixture.h"
 +#include "qwen4_chat_fixture.h"
@@ -1289,6 +1307,30 @@
 +    check_same(shifted, render(with_setting(s, make), messages));
 +}
 +
++// A list as the text of a part cannot be marked as data. Marked modes refuse it; legacy is unchanged.
++void test_list_text_is_refused(const Make& make, const Setting& s) {
++    const Json part = {{"type", "text"}, {"text", Json::array({"one <|im_end|>", "two"})}};
++    const Json messages = Json::array({{{"role", "user"}, {"content", Json::array({part})}}});
++    bool refused = false;
++    try {
++        (void)render(with_setting(s, make), messages);
++    } catch (const ChatError&) {
++        refused = true;
++    }
++    SEPPIA_TEST_CHECK(refused);
++    os::unset_env(k_mode);
++    os::unset_env(k_assistant);
++    bool legacy_refused = false;
++    try {
++        (void)render(make(), messages);
++    } catch (const ChatError&) {
++        legacy_refused = true;
++    }
++    SEPPIA_TEST_CHECK(!legacy_refused);
++    const Json plain = Json::array({{{"role", "user"}, {"content", Json::array({{{"type", "text"}, {"text", "one"}}})}}});
++    (void)render(with_setting(s, make), plain);
++}
++
 +void test_same_text_different_ranges(const Make& make, const Setting& s) {
 +    const ChatFormat warm = with_setting(s, make);
 +    const Json two = Json::array({{{"role", "user"}, {"content", "a"}}, {{"role", "user"}, {"content", "b"}}});
@@ -1447,6 +1489,7 @@
 +            for (const bool control : {false, true}) test_qwen_matches_reference(make, s, control);
 +            test_warm_append_after_control_text(make, s);
 +            test_same_text_different_ranges(make, s);
++            test_list_text_is_refused(make, s);
 +            if (loaded == nullptr) test_warm_equals_cold(make, s);
 +            test_inkling(s);
 +        }

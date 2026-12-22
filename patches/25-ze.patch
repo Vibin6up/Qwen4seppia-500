@@ -1551,7 +1551,7 @@
                      }
                      state_->token_history.push_back(anchor);
                      state_->cur_pos = round_pos + 1;
-@@ -977,9 +1027,16 @@
+@@ -989,9 +1039,16 @@
                                                      state_->dev_accept, stream_.get());
              } else if (use_fast_topk) {
                  (void)run_decode_impl(m, true, true, HeadMode::pruned_topk, sampler.params.top_k);
@@ -1571,7 +1571,7 @@
              } else {
                  const float* logits = run_decode_impl(m, true, true);
                  logits = modifier.apply(logits, state_->dev_logits, state_->dev_tokens + 1, m,
-@@ -994,8 +1051,16 @@
+@@ -1006,8 +1063,16 @@
                  }
                  nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                            state_->decode_scratch.capacity_bytes(), stream_.get());
@@ -1590,7 +1590,7 @@
              }
              CUDA_CHECK(cudaMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
                                         sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
-@@ -1014,6 +1079,9 @@
+@@ -1026,6 +1091,9 @@
              rl->accept(accepted, next_tok);
              if (is_tree && hftrace::g_side_host != nullptr) {
                  rl->tree(*hftrace::g_side_host, !use_fast_greedy);

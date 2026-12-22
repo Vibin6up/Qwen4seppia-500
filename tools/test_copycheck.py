@@ -185,6 +185,30 @@ class Tool(unittest.TestCase):
             self.assertEqual((body["stream"], "stream_options" in body), (name.endswith("stream"),) * 2)
         self.assertEqual(tasks[0][2], copycheck.cases()[0][2][:-1])
 
+    def test_edit_requests(self):
+        tasks = copycheck.tool_edit_cases()
+        self.assertEqual([x[0] for x in tasks], ["edit60-1", "edit60-1-stream", "edit150-1", "edit150-1-stream"])
+        self.assertEqual(copycheck.tool_edit_cases(), tasks)
+        self.assertNotEqual(copycheck.tool_edit_cases(101)[0][1], tasks[0][1])
+        for name, body, want in tasks:
+            text = body["messages"][0]["content"]
+            original = text.split("\n\n")[0].splitlines()[1:]
+            self.assertEqual(len(want), len(original))
+            changed = [j for j, (a, b) in enumerate(zip(original, want)) if a != b]
+            self.assertEqual(changed, list(range(2, len(want), 4)))
+            for j in changed:
+                self.assertEqual(original[j].split(" = ")[0], want[j].split(" = ")[0])
+                self.assertIn(f"- {want[j].replace(' = ', ' becomes ')}", text)
+            self.assertEqual(body["tool_choice"], dict(type="function", function=dict(name="save")))
+            self.assertEqual((body["stream"], "stream_options" in body), (name.endswith("stream"),) * 2)
+            self.assertEqual(body["temperature"], 0)
+
+    def test_edit_stage_sends_tool_rows(self):
+        sent = []
+        copycheck.run_lap(0, ("tooledit",), lambda stage, name, body, want, lap: sent.append((stage, name)))
+        self.assertEqual(sent, [("tool", n) for n in ("edit60-1", "edit60-1-stream", "edit150-1", "edit150-1-stream")])
+        self.assertEqual(list(copycheck.stage_list("tool,tooledit")), ["tool", "tooledit"])
+
     def replies(self, *arguments, name="save"):
         """The same calls as a plain payload and as a stream cut into small pieces."""
         usage = dict(prompt_tokens=50, completion_tokens=9, prompt_tokens_details=dict(cached_tokens=0))

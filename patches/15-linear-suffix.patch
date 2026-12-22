@@ -1,0 +1,21 @@
+--- a/src/models/qwen4/spec.cpp
++++ b/src/models/qwen4/spec.cpp
+@@ -965,6 +965,18 @@
+             clipped.max_tokens = k_draft;
+             clipped.host_count = k_draft;
+             clipped.count_dev = nullptr;
++            if (have_host_suffix) {
++                // The rows were computed for the suffix tokens in batch_tokens, and those are what gets
++                // emitted. prop can be a DFlash2 draft for the same anchor, so check the tokens that were
++                // run: set_inputs uploaded them just above. They are a point proposal without scores.
++                clipped.mode = draft::Mode::greedy_only;
++                clipped.tokens_dev = state_->dev_tokens + 1;
++                clipped.logits_dev = nullptr;
++                clipped.confidences_dev = nullptr;
++                clipped.sparse_ids_dev = nullptr;
++                clipped.sparse_probs_dev = nullptr;
++                clipped.sparse_k_elems = 0;
++            }
+ 
+             if (use_fast_greedy) {
+                 (void)run_decode_impl(m, true, true, HeadMode::pruned_argmax, 0);
