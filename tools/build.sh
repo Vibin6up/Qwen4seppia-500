@@ -16,7 +16,8 @@ case "$profile" in
     fable) series=(01 02 03 04 10 11 12 13 14 15 16 22) ;;
     fable23) series=(01 02 03 04 10 11 12 13 14 15 16 22 23) ;;  # fable plus the width-rule switch (rejected, kept for study)
     lab) series=(01 02 03 04 10 11 12 13 14 15 16 22 21 24 25 26 27 28 29) ;;
-    *) echo 'Expected stock, tune28, daily, fable, fable23, lab or replay' >&2; exit 2;;
+    head33) series=(01 02 03 04 10 11 12 13 14 15 16 22 23 33) ;;  # fable23 plus the pruned output head (a measured loss, kept for study)
+    *) echo 'Expected stock, tune28, daily, fable, fable23, lab, head33 or replay' >&2; exit 2;;
 esac
 # OUT names the folder under runs/. Default is the profile name.
 out="$PWD/runs/${OUT:-$profile}"

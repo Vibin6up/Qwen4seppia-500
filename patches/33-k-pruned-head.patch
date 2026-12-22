@@ -1,0 +1,395 @@
+--- a/src/kernels/head/pruned_unembed.cu
++++ b/src/kernels/head/pruned_unembed.cu
+@@ -45,6 +45,7 @@
+     uint32_t surv3_count;
+     uint32_t surv4_count;
+     uint32_t done_ctas;
++    uint32_t query_surv[k_max_rows];
+ };
+ static_assert(sizeof(ScratchHeader) <= k_header_bytes);
+ 
+@@ -59,6 +60,7 @@
+     uint8_t* surv4_masks;
+     float* topk_vals_stage;
+     int32_t* topk_ids_stage;
++    Totals* totals;
+ };
+ 
+ ScratchView bind_scratch(const Workspace& ws, int max_m, int rows) {
+@@ -82,6 +84,7 @@
+     sv.topk_vals_stage = reinterpret_cast<float*>(p);
+     p += math::align_up(topk_elems * sizeof(float), k_align_bytes);
+     sv.topk_ids_stage = reinterpret_cast<int32_t*>(p);
++    sv.totals = ws.totals;
+     return sv;
+ }
+ 
+@@ -822,6 +825,7 @@
+             hdr->h_err_eps[m] = sqrtf(tot_err) * k_rad_pad + k_err_rel_pad * h_norm;
+             hdr->h_delta[m] = delta;
+             hdr->best_packed[m] = 0ull;
++            hdr->query_surv[m] = 0u;
+             if (m == 0) {
+                 hdr->surv2_count = 0u;
+                 hdr->surv3_count = 0u;
+@@ -1420,6 +1424,26 @@
+     }
+ }
+ 
++// Launches are ordered on one stream and only the last block calls this, so plain updates are enough.
++__device__ __forceinline__ void add_totals(const ScratchHeader* hdr, int m_count, int rows,
++                                           Totals* t) {
++    const uint32_t n3 = hdr->surv3_count;
++    const uint32_t n4 = hdr->surv4_count;
++    for (int m = 0; m < m_count; ++m) {
++        const uint32_t n = __ldcg(&hdr->query_surv[m]);
++        t->query_min = (t->queries == 0ull) ? n : min(t->query_min, n);
++        t->query_max = max(t->query_max, n);
++        t->query_surv += n;
++        t->queries += 1ull;
++    }
++    t->union3 += n3;
++    t->union4 += n4;
++    t->union3_max = max(t->union3_max, n3);
++    t->union4_max = max(t->union4_max, n4);
++    if (n3 > static_cast<uint32_t>(rows) || n4 > static_cast<uint32_t>(rows)) t->overflow += 1u;
++    t->launches += 1ull;
++}
++
+ template <int H, PrunedFmt Fmt>
+ __global__ void __launch_bounds__(256)
+ verify_finalize_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count,
+@@ -1427,11 +1451,15 @@
+                        int rows, float softcap, ScratchHeader* __restrict__ hdr,
+                        const int32_t* __restrict__ surv4_rows,
+                        const uint8_t* __restrict__ surv4_masks, int32_t* __restrict__ out,
+-                       Stats* __restrict__ stats_dev) {
++                       Stats* __restrict__ stats_dev, Totals* __restrict__ totals) {
+     __shared__ unsigned long long cta_best[k_max_rows];
++    __shared__ uint32_t cta_surv[k_max_rows];
+     __shared__ bool is_last;
+ 
+-    if (static_cast<int>(threadIdx.x) < m_count) cta_best[threadIdx.x] = 0ull;
++    if (static_cast<int>(threadIdx.x) < m_count) {
++        cta_best[threadIdx.x] = 0ull;
++        cta_surv[threadIdx.x] = 0u;
++    }
+     __syncthreads();
+ 
+     const uint32_t n4 = hdr->surv4_count;
+@@ -1443,6 +1471,11 @@
+          idx < n4; idx += total_g16) {
+         const int r = surv4_rows[idx];
+         uint32_t mask = static_cast<uint32_t>(surv4_masks[idx]);
++        if (totals != nullptr && gl == 0) {
++            for (uint32_t b = mask; b != 0u; b &= b - 1u) {
++                atomicAdd(&cta_surv[__ffs(static_cast<int>(b)) - 1], 1u);
++            }
++        }
+         const float sc = exact_scale<Fmt>(w_scales, r);
+         if constexpr (Fmt == PrunedFmt::q6_k || Fmt == PrunedFmt::q6_k_s8tc) {
+             if ((mask & (mask - 1u)) != 0u) {
+@@ -1480,6 +1513,9 @@
+     if (static_cast<int>(threadIdx.x) < m_count && cta_best[threadIdx.x] != 0ull) {
+         atomicMax(&hdr->best_packed[threadIdx.x], cta_best[threadIdx.x]);
+     }
++    if (totals != nullptr && static_cast<int>(threadIdx.x) < m_count) {
++        atomicAdd(&hdr->query_surv[threadIdx.x], cta_surv[threadIdx.x]);
++    }
+ 
+     __threadfence();
+     __syncthreads();
+@@ -1500,6 +1536,7 @@
+         stats_dev->surv4_rows = hdr->surv4_count;
+         stats_dev->total_rows = static_cast<uint32_t>(rows);
+     }
++    if (threadIdx.x == 0 && totals != nullptr) add_totals(hdr, m_count, rows, totals);
+ }
+ 
+ __device__ __forceinline__ void insert_topk_unique_smem(float* sm_vals, int32_t* sm_ids, int top_k,
+@@ -1633,7 +1670,8 @@
+                             const uint8_t* __restrict__ surv4_masks,
+                             float* __restrict__ topk_vals_stage,
+                             int32_t* __restrict__ topk_ids_stage, int32_t* __restrict__ ids_out,
+-                            float* __restrict__ vals_out, Stats* __restrict__ stats_dev) {
++                            float* __restrict__ vals_out, Stats* __restrict__ stats_dev,
++                            Totals* __restrict__ totals) {
+     __shared__ float cta_vals[k_max_rows][k_max_top_k];
+     __shared__ int32_t cta_ids[k_max_rows][k_max_top_k];
+     __shared__ float wave_vals[k_max_rows][16];
+@@ -1654,6 +1692,7 @@
+     const int g16 = tid >> 4;
+     const int gl = tid & 15;
+     const uint32_t step_rows = static_cast<uint32_t>(gridDim.x) * 16u;
++    uint32_t n_query = 0u;
+ 
+     for (uint32_t base = static_cast<uint32_t>(blockIdx.x) * 16u; base < n4; base += step_rows) {
+         const uint32_t idx = base + static_cast<uint32_t>(g16);
+@@ -1705,6 +1744,7 @@
+             const uint8_t bit = static_cast<uint8_t>(1u << m);
+             for (int i = 0; i < 16; ++i) {
+                 if ((wave_masks[i] & bit) != 0u && wave_rows[i] != 0x7FFFFFFF) {
++                    ++n_query;
+                     insert_topk_unique_smem(cta_vals[m], cta_ids[m], top_k, wave_vals[m][i],
+                                             wave_rows[i]);
+                 }
+@@ -1713,6 +1753,8 @@
+         __syncthreads();
+     }
+ 
++    if (totals != nullptr && tid < m_count) atomicAdd(&hdr->query_surv[tid], n_query);
++
+     for (int i = tid; i < m_count * top_k; i += 256) {
+         const int pm = i / top_k;
+         const int pk = i % top_k;
+@@ -1788,6 +1830,7 @@
+         stats_dev->surv4_rows = hdr->surv4_count;
+         stats_dev->total_rows = static_cast<uint32_t>(rows);
+     }
++    if (threadIdx.x == 0 && totals != nullptr) add_totals(hdr, m_count, rows, totals);
+ }
+ 
+ template <int H, int k_m_cap>
+@@ -1892,14 +1935,15 @@
+     if constexpr (IsTopK) {
+         verify_finalize_topk_kernel<H, Fmt><<<k_pass1_ctas, 256, 0, stream>>>(
+             x_bf16, m, top_k, round_bf16_out, w_data, w_scales, rows, sv.hdr, sv.surv4_rows,
+-            sv.surv4_masks, sv.topk_vals_stage, sv.topk_ids_stage, ids_out, vals_out, stats_dev);
++            sv.surv4_masks, sv.topk_vals_stage, sv.topk_ids_stage, ids_out, vals_out, stats_dev,
++            sv.totals);
+     } else {
+         (void)top_k;
+         (void)round_bf16_out;
+         (void)vals_out;
+         verify_finalize_kernel<H, Fmt><<<k_pass1_ctas, 256, 0, stream>>>(
+             x_bf16, m, w_data, w_scales, rows, softcap, sv.hdr, sv.surv4_rows, sv.surv4_masks,
+-            ids_out, stats_dev);
++            ids_out, stats_dev, sv.totals);
+     }
+     CUDA_CHECK(cudaGetLastError());
+ }
+--- a/src/kernels/head/pruned_unembed.h
++++ b/src/kernels/head/pruned_unembed.h
+@@ -51,9 +51,24 @@
+     int cols = 0;
+ };
+ 
++// Survivor counts summed on the device over launches. Written by the last block of each launch.
++struct Totals {
++    unsigned long long launches = 0;
++    unsigned long long queries = 0;         // verified rows
++    unsigned long long query_surv = 0;      // rescored tokens, summed over verified rows
++    unsigned long long union3 = 0;          // vocabulary rows read from plane 3
++    unsigned long long union4 = 0;          // vocabulary rows rescored
++    uint32_t query_min = 0;
++    uint32_t query_max = 0;
++    uint32_t union3_max = 0;
++    uint32_t union4_max = 0;
++    uint32_t overflow = 0;    // launches with more survivors than the buffers hold
++};
++
+ struct Workspace {
+     void* scratch = nullptr;
+     std::size_t scratch_bytes = 0;
++    Totals* totals = nullptr;
+ };
+ 
+ struct Handle {
+@@ -75,6 +90,7 @@
+ static_assert(std::is_trivially_copyable_v<Workspace>);
+ static_assert(std::is_trivially_copyable_v<Handle>);
+ static_assert(std::is_trivially_copyable_v<Stats>);
++static_assert(std::is_trivially_copyable_v<Totals>);
+ 
+ constexpr IndexBytes index_bytes(int rows, int cols = k_hidden) noexcept {
+     if (rows <= 0 || !is_supported_cols(cols)) return IndexBytes{};
+--- a/src/models/qwen4/forward.cpp
++++ b/src/models/qwen4/forward.cpp
+@@ -1797,7 +1797,9 @@
+                                             : nn::Tensor<const __nv_bfloat16>{},
+                               nullptr, hc_q8_valid, false, head_taps, num_taps_, last_slot,
+                               dummy_q8);
+-    if (head_mode == HeadMode::pruned_argmax &&
++    // Set only with SEPPIA_PRUNED_HEAD=1 when the INT8 head is supported. See init_pruned_unembed.
++    const bool pruned_head = state_->pruned_unembed.ws.totals != nullptr;
++    if (head_mode == HeadMode::pruned_argmax && !pruned_head &&
+         kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, 1)) {
+         auto sc = c.scope();
+         auto ws = c.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
+@@ -1813,7 +1815,7 @@
+                 final_h.data, m, state_->pruned_unembed.weights, state_->pruned_unembed.index,
+                 state_->dev_argmax, state_->pruned_unembed.ws, c.stream, nullptr, 0.0f);
+         }
+-    } else if (head_mode == HeadMode::pruned_topk &&
++    } else if (head_mode == HeadMode::pruned_topk && !pruned_head &&
+                kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, m, pruned_top_k)) {
+         auto sc = c.scope();
+         auto ws = c.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
+@@ -1830,7 +1832,7 @@
+                                         state_->pruned_unembed.weights,
+                                         state_->pruned_unembed.index, state_->dev_topk_ids,
+                                         state_->dev_topk_vals, state_->pruned_unembed.ws, c.stream,
+-                                        nullptr, false);
++                                        nullptr, pruned_head);
+         }
+     } else {
+         make_lm_head().forward(c, final_h, {state_->dev_logits, m, model_.vocab_size});
+--- a/src/models/qwen4/internal.h
++++ b/src/models/qwen4/internal.h
+@@ -351,6 +351,7 @@
+         kernels::head::pruned::Index index{};
+         kernels::head::pruned::Workspace ws{};
+         weights::Dense weights{};
++        cuda::DeviceBuffer totals_buf;
+         bool ready = false;
+ 
+         void reset() noexcept {
+@@ -360,6 +361,7 @@
+             weights = {};
+             index_buf = {};
+             ws_buf = {};
++            totals_buf = {};
+         }
+     } pruned_unembed;
+ 
+@@ -494,6 +496,7 @@
+     void allocate_state(int ctx_tokens);
+     void allocate_scratch();
+     void init_pruned_unembed();
++    void report_pruned_head();
+     void ensure_kv_capacity(int needed_tokens);
+     void set_kv_mapped_tokens(int target_tokens);
+     void grow_kv_mapped(int target_tokens);
+--- a/src/models/qwen4/qwen4.cpp
++++ b/src/models/qwen4/qwen4.cpp
+@@ -17,6 +17,7 @@
+ 
+ #include <algorithm>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <memory>
+ #include <stdexcept>
+@@ -1062,16 +1063,37 @@
+     }
+ }
+ 
++// SEPPIA_PRUNED_HEAD=1: decode rounds score the vocabulary with head::pruned (BF16 activations) in place
++// of dense::s8tc_q6k_topk (INT8 activations). Read once.
++static bool pruned_head_on() noexcept {
++    static const bool on = [] {
++        const char* e = std::getenv("SEPPIA_PRUNED_HEAD");
++        return e != nullptr && e[0] == '1' && e[1] == '\0';
++    }();
++    return on;
++}
++
+ void Qwen4Runtime::init_pruned_unembed() {
++    const bool replaces_s8tc =
++        pruned_head_on() && kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
++    const auto refuse = [&](const char* why) {
++        if (replaces_s8tc) {
++            std::fprintf(stderr, "PRUNEDHEAD refused, using the INT8 head: %s\n", why);
++        }
++    };
++    if (!cfg_.use_pruned_unembed || cfg_.facts.cc_major >= 10) {
++        refuse("disabled by config or GPU generation");
++    }
+     if (!cfg_.use_pruned_unembed || state_->pruned_unembed.ready || cfg_.facts.cc_major >= 10) {
+         return;
+     }
+     const weights::Dense& w = weights_->lm_head;
+-    if (kernels::dense::supports_s8tc_q6k_topk(w, 1, 1)) {
++    if (kernels::dense::supports_s8tc_q6k_topk(w, 1, 1) && !replaces_s8tc) {
+         return;
+     }
+     if (w.data == nullptr || w.row_map != nullptr ||
+         !kernels::head::pruned::is_supported_cols(w.cols)) {
++        refuse("unsupported head shape");
+         return;
+     }
+     if (w.format != weights::DenseFormat::q6_k && w.format != weights::DenseFormat::int8 &&
+@@ -1086,8 +1108,25 @@
+     std::size_t free_bytes = 0;
+     std::size_t total_bytes = 0;
+     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
++    std::size_t kv_rest_bytes = 0;    // KV that is reserved for the full context but not mapped yet
++    if (replaces_s8tc) {
++        const KvLayoutBytes full = kv_layout_bytes(state_->kv_fmt, state_->max_ctx, model_);
++        for (int f = 0; f < state_->num_full; ++f) {
++            const auto fi = static_cast<std::size_t>(f);
++            kv_rest_bytes += heap_grow_delta(state_->kv_k_heaps[fi], full.k) +
++                             heap_grow_delta(state_->kv_v_heaps[fi], full.v) +
++                             heap_grow_delta(state_->kv_aux_heaps[fi], full.aux) +
++                             heap_grow_delta(state_->qsa_pool_heaps[fi], full.pool);
++        }
++    }
+     if (idx_bytes == 0 || ws_bytes == 0 ||
+-        free_bytes < idx_bytes + ws_bytes + k_pruned_headroom_bytes) {
++        free_bytes < idx_bytes + ws_bytes + k_pruned_headroom_bytes + kv_rest_bytes) {
++        char why[192];
++        std::snprintf(why, sizeof(why),
++                      "free %.0f MiB < index %.0f + workspace %.0f + unmapped KV %.0f + reserve %.0f",
++                      free_bytes / k_mib_bytes, idx_bytes / k_mib_bytes, ws_bytes / k_mib_bytes,
++                      kv_rest_bytes / k_mib_bytes, k_pruned_headroom_bytes / k_mib_bytes);
++        refuse(why);
+         return;
+     }
+     state_->pruned_unembed.index_buf = cuda::DeviceBuffer(idx_bytes);
+@@ -1100,9 +1139,38 @@
+     state_->pruned_unembed.weights.rows = rows;
+     kernels::head::pruned::build(state_->pruned_unembed.weights, state_->pruned_unembed.index,
+                                  stream_.get());
++    if (replaces_s8tc) {
++        using kernels::head::pruned::Totals;
++        state_->pruned_unembed.totals_buf = cuda::DeviceBuffer(sizeof(Totals));
++        state_->pruned_unembed.ws.totals =
++            static_cast<Totals*>(state_->pruned_unembed.totals_buf.data());
++        CUDA_CHECK(cudaMemsetAsync(state_->pruned_unembed.ws.totals, 0, sizeof(Totals),
++                                   stream_.get()));
++        std::fprintf(stderr, "PRUNEDHEAD on: index_bytes=%zu workspace_bytes=%zu vocab=%d\n",
++                     idx_bytes, ws_bytes, rows);
++    }
+     state_->pruned_unembed.ready = true;
+ }
+ 
++// One line per request. Called after the last round, never inside one.
++void Qwen4Runtime::report_pruned_head() {
++    auto* const totals = state_->pruned_unembed.ws.totals;
++    if (totals == nullptr) return;
++    kernels::head::pruned::Totals t{};
++    CUDA_CHECK(cudaMemcpyAsync(&t, totals, sizeof(t), cudaMemcpyDeviceToHost, stream_.get()));
++    cuda::sync_download(stream_.get());
++    CUDA_CHECK(cudaMemsetAsync(totals, 0, sizeof(t), stream_.get()));
++    const double q = t.queries > 0 ? static_cast<double>(t.queries) : 1.0;
++    const double n = t.launches > 0 ? static_cast<double>(t.launches) : 1.0;
++    std::fprintf(stderr,
++                 "PRUNEDHEAD launches=%llu rows=%llu surv_per_row min=%u mean=%.0f max=%u "
++                 "plane3_per_launch mean=%.0f max=%u rescored_per_launch mean=%.0f max=%u "
++                 "overflow=%u\n",
++                 t.launches, t.queries, t.query_min, static_cast<double>(t.query_surv) / q,
++                 t.query_max, static_cast<double>(t.union3) / n, t.union3_max,
++                 static_cast<double>(t.union4) / n, t.union4_max, t.overflow);
++}
++
+ void Qwen4Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
+     graphs_.clear();
+     wide_graphs_.clear();
+--- a/src/models/qwen4/spec.cpp
++++ b/src/models/qwen4/spec.cpp
+@@ -504,6 +504,7 @@
+         ++pos;
+     }
+ 
++    report_pruned_head();
+     return stats;
+ }
+ 
+@@ -1158,6 +1159,7 @@
+ 
+     std::fprintf(stderr,"W19 %d %d %d %d %d\n",int(stats.generated_tokens),int(stats.rounds),int(stats.accepted_tokens),small19,large19);
+     stats19();
++    report_pruned_head();
+     return stats;
+ }
+ 

@@ -256,6 +256,14 @@ Fallback for patch 10: wide rounds may only write positions below the index budg
 
 Experimental, in no profile; apply on top of the `lab` series. `HF_P_DOWN=tree|plain|mma`, `HF_P_UP=tree|plain`, `HF_P_ATTN=tree`, `HF_P_NATIVE=tree` make one path use the other's kernel for one component (`mma` is a BF16 tensor-core kernel present in the source but unused). Not timed. One kernel in a file the patch does not touch compiles differently with it, so compare arms of one binary only (report `path.md`).
 
+### [33 · Pruned output head](patches/33-k-pruned-head.patch)
+
+A measured loss, in no recommended profile; build it with the `head33` profile. With `SEPPIA_PRUNED_HEAD=1`, decode rounds score the vocabulary through a three-plane pruned scan of the INT8 output head (BF16 activations) and rescore the survivors, instead of the full matrix product. With the switch unset the binary answers exactly as the fable series does (190 of 190 on the chat set).
+
+- **Result:** 15% slower on both cards (219 and 222 tok/s against 257 and 260; `gpu/hf27`), and only 87 of 190 answers equal the control's, so the scan is not exact as built. The engine's own `PRUNEDHEAD` counters show why it cannot be faster: about 242,000 of 248,320 tokens survive to the third plane and about 105,000 are rescored per launch.
+- **Measured on** series 01 02 03 04 10 11 12 13 14 15 22 23 33 (before patch 16 joined the series). The patch applies without offsets on the `head33` series; that series itself was not run.
+- **What would change the verdict:** a bound that discards most of the vocabulary before the third plane, and a logit-level exactness test before any timing.
+
 ### Profiles (`tools/build.sh`)
 
 | Profile | Patch series |
@@ -266,6 +274,7 @@ Experimental, in no profile; apply on top of the `lab` series. `HF_P_DOWN=tree|p
 | daily | 01 02 03 04 |
 | fable | 01 02 03 04 10 11 12 13 14 15 16 22 |
 | fable23 | the fable series, then 23 (the width-rule switch: faster by 0.4% but it changes replies, so it is not in fable) |
+| head33 | the fable23 series, then 33 (the pruned output head: a measured loss) |
 | lab | the fable series, then 21 24 25 26 27 28 29 |
 
 ### Running the fable profile (`tools/serve.py`)
