@@ -102,8 +102,13 @@ class PathDiff(unittest.TestCase):
     def test_refuses_logs_that_do_not_match(self):
         plain, _ = self.logs()
         self.assertEqual(self.run_main(plain, self.write(request(1, [5])))[0], 2)
-        other = self.write(request(1, [5], seed=3), request(2, [5]))
+        other = self.write(request(1, [5], top_k=64), request(2, [5]))
         self.assertEqual(self.run_main(plain, other)[0], 2)
+        # A seed matters only when something is drawn: a client that sends none gets a new one per run.
+        drawn = [self.write(request(1, [5], temperature=.6, seed=s), request(2, [5])) for s in (3, 4)]
+        self.assertEqual(self.run_main(*drawn)[0], 2)
+        greedy = [self.write(request(1, [5], seed=s), request(2, [5])) for s in (3, 4)]
+        self.assertNotEqual(self.run_main(*greedy)[0], 2)
         self.assertEqual(self.run_main(plain, self.write())[0], 2)
         self.assertEqual(self.run_main(plain, self.write(("HFROUNDS", rounds())))[0], 2)    # no "out"
 

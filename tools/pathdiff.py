@@ -94,7 +94,10 @@ def slope(rows):
 
 
 def same_request(a, b):
-    return all(a[k] == b[k] for k in ("seed", "temperature", "top_k", "top_p", "min_p"))
+    # At temperature 0 nothing is drawn, and a client that sends no seed gets a new one per run.
+    keys = ("temperature", "top_k", "top_p", "min_p") if a["temperature"] == 0 == b["temperature"] else \
+        ("seed", "temperature", "top_k", "top_p", "min_p")
+    return all(a[k] == b[k] for k in keys)
 
 
 def main(argv=None):
