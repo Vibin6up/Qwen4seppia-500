@@ -1,0 +1,69 @@
+--- a/src/models/common/dflash2_kernels.cu
++++ b/src/models/common/dflash2_kernels.cu
+@@ -111,9 +111,21 @@
+     set24<<<1,1,0,st>>>(param24,1);g->launch(st);set24<<<1,1,0,st>>>(param24,0);++redos24;
+  }
+ }
++// HF_K_WIDTHPIN: 0 (default) as before, 1 pinned width word, 2 also uploads the PLE context early.
++int widthpin24(){
++ static const int v=[]{const char* e=std::getenv("HF_K_WIDTHPIN");return e&&(*e=='1'||*e=='2')&&!e[1]?*e-'0':0;}();
++ return v;
++}
+ int start24(const void* tree,int width,cudaStream_t st){
+  if(!sampled24)return width;
+  if(!graph24||tree!=&param24->tree_spec)std::abort();
++ if(mode24==2 && widthpin24()){
++   // Same 4 bytes, same stream, same sync. host24 is pinned and unused in mode 2.
++   CUDA_CHECK(cudaMemcpyAsync(&host24->n,&param24->tree_spec.num_nodes,4,cudaMemcpyDeviceToHost,st));CUDA_CHECK(cudaStreamSynchronize(st));
++   const int w=host24->n;
++   if(w!=4&&w!=8)std::abort();
++   return w;
++ }
+  if(mode24==2){
+    int w=0;CUDA_CHECK(cudaMemcpyAsync(&w,&param24->tree_spec.num_nodes,4,cudaMemcpyDeviceToHost,st));CUDA_CHECK(cudaStreamSynchronize(st));
+    if(w!=4&&w!=8)std::abort();
+--- a/src/models/qwen4/forward.cpp
++++ b/src/models/qwen4/forward.cpp
+@@ -28,8 +28,12 @@
+ #include <string>
+ #include <initializer_list>
+ #include <optional>
++#include <utility>
+ #include <vector>
+ 
++// Set by the tree round when it already queued the PLE context upload (HF_K_WIDTHPIN=2).
++bool ple_prev_early24 = false;
++
+ namespace seppia::models::qwen4 {
+ namespace {
+ 
+@@ -1821,7 +1825,7 @@
+             stage_ple_from_history(tok_span);
+             state_->ple_ready_event.wait(stream_.get());
+         }
+-    } else if (ple_uva) {
++    } else if (ple_uva && !std::exchange(ple_prev_early24, false)) {
+         upload_ple_prev_from_history();
+     }
+ 
+--- a/src/models/qwen4/spec.cpp
++++ b/src/models/qwen4/spec.cpp
+@@ -2,6 +2,7 @@
+ #include <cuda_runtime.h>
+ extern int start24(const void*,int,cudaStream_t);extern void done24(int,const int*);extern void mark24(cudaStream_t);
+ extern void policy19(int,cudaStream_t);extern void stats19();
++extern int widthpin24();extern bool ple_prev_early24;
+ #include "models/qwen4/internal.h"
+ 
+ #include "core/cuda_check.h"
+@@ -771,6 +772,10 @@
+             CUDA_CHECK(cudaMemcpyAsync(state_->dev_pos, state_->host_pos_pinned,
+                                        2 * sizeof(int64_t), cudaMemcpyHostToDevice, stream_.get()));
+ 
++            if (widthpin24() == 2 && state_->has_ple && weights_->ple_uva_dev_ptr != nullptr) {
++                upload_ple_prev_from_history();
++                ple_prev_early24 = true;
++            }
+             if constexpr (k_log) rl->lap(hftrace::k_pre);
+             width19=start24(tree_spec_dev,width19,stream_.get());
+             int32_t* emitted_dev = state_->dev_emitted;

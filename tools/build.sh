@@ -7,13 +7,15 @@ sha=3b9df2c1a4af151919df24aeccce57b369999e0aa85afa0b7fc079ad2725051a
 profile=${1:-daily}
 # Patch series per profile. daily is the published reference and stays as it was.
 # fable is daily plus the fixes from the first development pass. See PATCHES.md.
+# lab is fable plus speed candidates that are off unless a switch is set. It is for A/B runs, not for serving.
 case "$profile" in
     stock) series=() ;;
     replay) series=(01 02) ;;
     tune28) series=(01 02 04) ;;
     daily) series=(01 02 03 04) ;;
     fable) series=(01 02 03 04 10 11 12 13) ;;
-    *) echo 'Expected stock, tune28, daily, fable or replay' >&2; exit 2;;
+    lab) series=(01 02 03 04 10 11 12 13 21 22 24) ;;
+    *) echo 'Expected stock, tune28, daily, fable, lab or replay' >&2; exit 2;;
 esac
 # OUT names the folder under runs/. Default is the profile name.
 out="$PWD/runs/${OUT:-$profile}"

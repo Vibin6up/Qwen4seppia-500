@@ -1,0 +1,971 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -621,6 +621,7 @@
+     seppia_add_test(l0 models_lora_fold tests/l0/models_lora_fold.cpp seppia_lora seppia_gpu_cuda)
+     seppia_add_test(l0 kernels_dense_gemv tests/l0/kernels_dense_gemv.cpp seppia_kernels_dense seppia_gpu_cuda seppia_models_common_host)
+     seppia_add_test(l0 kernels_hcpair tests/l0/kernels_hcpair.cpp seppia_kernels_dense seppia_gpu_cuda)
++    seppia_add_test(l0 kernels_uppack tests/l0/kernels_uppack.cpp seppia_kernels_dense seppia_kernels_moe seppia_gpu_cuda)
+     seppia_add_test(l0 kernels_moe_experts tests/l0/kernels_moe_experts.cpp seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)
+     seppia_add_test(l0 kernels_moe_lora tests/l0/kernels_moe_lora.cpp seppia_nn seppia_kernels_moe seppia_gpu_cuda)
+     seppia_add_test(l0 kernels_moe_cache tests/l0/kernels_moe_cache.cpp seppia_kernels_moe seppia_gpu_cuda)
+--- a/src/kernels/dense/dense.h
++++ b/src/kernels/dense/dense.h
+@@ -117,10 +117,22 @@
+     void* tap_out = nullptr;
+     std::size_t tap_row_elems = 0;
+     std::size_t tap_col_offset = 0;
++    bool emit_pack = false;    // with emit_q8: also write expert_pack() for moe::up_packed
+ };
+ static_assert(std::is_trivially_copyable_v<GatedMixSpec>);
+ static_assert(!std::is_polymorphic_v<GatedMixSpec>);
+ 
++// INT8 rows in the byte order of the expert gate/up kernels: 32 bytes per 32 inputs, one scale each.
++// They live in INT8 slot 2, which no projection of the decode graph uses.
++struct ExpertPack {
++    uint8_t* qs = nullptr;
++    float* ds = nullptr;
++};
++ExpertPack expert_pack();
++
++// Whether the gated mix can write expert_pack() for this weight. It needs the s8tc Q6_K path.
++bool can_emit_expert_pack(const weights::Dense& w, int m, int groups, int group_dim) noexcept;
++
+ bool can_gemv_gated_mix(const weights::Dense& w, int m, int groups, int group_dim) noexcept;
+ 
+ void gemv_gated_mix(const void* x_bf16, const void* xn_bf16, int m, int cols,
+--- a/src/kernels/dense/gemv.cu
++++ b/src/kernels/dense/gemv.cu
+@@ -3788,6 +3788,16 @@
+                sizeof(float);
+ }
+ 
++ExpertPack expert_pack() {
++    const Q8ScratchDev q8 = slot_of(q8_scratch_for_current_device(), 2);
++    return ExpertPack{reinterpret_cast<uint8_t*>(q8.qs), reinterpret_cast<float*>(q8.ds)};
++}
++
++bool can_emit_expert_pack(const weights::Dense& w, int m, int groups, int group_dim) noexcept {
++    return can_gemv_gated_mix(w, m, groups, group_dim) && groups == 4 &&
++           w.layout == weights::DenseLayout::s8tc_16x32 && w.format == weights::DenseFormat::q6_k;
++}
++
+ void gemv_gated_mix(const void* x_bf16, const void* xn_bf16, int m, int cols,
+                     const weights::Dense& w, const GatedMixSpec& spec, bool x_q8_ready,
+                     void* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths,
+@@ -3808,10 +3818,12 @@
+     auto* out_u16 = static_cast<uint16_t*>(out_bf16);
+     const auto* xn = static_cast<const __nv_bfloat16*>(xn_bf16);
+     if (w.layout == weights::DenseLayout::s8tc_16x32 && spec.groups == 4) {
++        const ExpertPack pack = spec.emit_pack ? expert_pack() : ExpertPack{};
+         detail::s8tc_gated_mix_q8(w, m, q8_in.qs, q8_in.ds, xn, out_u16, q8_out.qs, q8_out.ds, spec,
+-                                  use_l2, stream);
++                                  use_l2, stream, pack.qs, pack.ds);
+         return;
+     }
++    SEPPIA_CHECK(!spec.emit_pack, "dense::gemv_gated_mix: expert rows need the s8tc layout");
+     dispatch_m(m, "dense::gemv_gated_mix: m must be in 1..8", [&](auto mc) {
+         launch_gated_mix<std::decay_t<decltype(mc)>::value>(w, q8_in, q8_out, xn, out_u16, spec,
+                                                             use_l2, stream);
+@@ -3834,9 +3846,11 @@
+     const Q8ScratchDev in = slot_of(base, silu.q8_in_slot);
+     const Q8ScratchDev lo = slot_of(base, silu.q8_out_slot);
+     const Q8ScratchDev out = slot_of(base, mix.q8_out_slot);
++    const ExpertPack pack = mix.emit_pack ? expert_pack() : ExpertPack{};
+     detail::s8tc_hc_pair(down, up, m, in.qs, in.ds, in.split_partial, in.split_done, tail_out,
+                          lo.qs, lo.ds, static_cast<const __nv_bfloat16*>(xn_bf16),
+-                         static_cast<uint16_t*>(out_bf16), out.qs, out.ds, silu, mix, stream);
++                         static_cast<uint16_t*>(out_bf16), out.qs, out.ds, silu, mix, stream,
++                         pack.qs, pack.ds);
+     return true;
+ }
+ 
+--- a/src/kernels/dense/s8tc.cu
++++ b/src/kernels/dense/s8tc.cu
+@@ -1072,6 +1072,23 @@
+     }
+ }
+ 
++// INT8 rows for the expert gate/up kernels (HF_K_UPFIX), with the formula and byte order small27 and s17_up
++// use on the same BF16 input. emit_q8_warp32 divides instead (127 / amax), which gives another code when
++// |v| * inv_d lands on a rounding tie, so its output cannot be reused. Byte 2i holds x[i], byte 2i+1 x[16+i].
++__device__ __forceinline__ void emit_expert_pack_warp32(uint16_t bf_bits, uint8_t* pack_qs,
++                                                        float* pack_ds, std::size_t blk, int lane) {
++    const float v = bf16_bits_to_f32(bf_bits);
++    float amax = fabsf(v);
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
++    }
++    const float inv_d = amax > 0.0f ? (127.0f * __frcp_rn(amax)) : 0.0f;
++    pack_qs[blk * 32u + static_cast<std::size_t>(2 * (lane & 15) + (lane >> 4))] =
++        static_cast<uint8_t>(f32_to_i8_byte(v, inv_d));
++    if (lane == 0) pack_ds[blk] = amax * (1.0f / 127.0f);
++}
++
+ template <weights::DenseFormat Fmt, int BT, l2::Evict Evict>
+ __global__ void __launch_bounds__(256)
+ s8tc_gated_mix_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
+@@ -1205,6 +1222,142 @@
+     }
+ }
+ 
++// s8tc_gated_mix_kernel plus the expert rows. Same text apart from the last call.
++template <weights::DenseFormat Fmt, int BT, l2::Evict Evict>
++__global__ void __launch_bounds__(256)
++s8tc_gated_mix_pack_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
++                      const float2* __restrict__ q8_ds, const __nv_bfloat16* __restrict__ xn,
++                      uint16_t* __restrict__ out_bf16, uint16_t* __restrict__ tap_out,
++                      std::size_t tap_row_elems, std::size_t tap_col_offset,
++                      int32_t* __restrict__ q8_qs_out, float2* __restrict__ q8_ds_out,
++                      int group_dim, int cols, int active_m, uint8_t* __restrict__ pack_qs,
++                      float* __restrict__ pack_ds) {
++    const int m_off = static_cast<int>(blockIdx.y) * (BT * 8);
++    if (m_off >= active_m) return;
++    const int loc_m = min(BT * 8, active_m - m_off);
++    const int qblk = static_cast<int>(blockIdx.x);
++    const int tid = static_cast<int>(threadIdx.x);
++    const int wid = tid >> 5;
++    const int lane = tid & 31;
++    const int gid = lane >> 2;
++    const int gth = lane & 3;
++    const int wid_dt = wid & 1;
++    const int wid_s = wid >> 1;
++    const int tiles_per_group = group_dim >> 4;
++    const int tile_idx = wid_s * tiles_per_group + qblk * 2 + wid_dt;
++
++    const int n_blks = cols >> 5;
++    constexpr std::size_t k_tb = detail::s8tc_tile_bytes_ct<Fmt>();
++    const uint8_t* tp =
++        w_tiles + static_cast<std::size_t>(tile_idx) * static_cast<std::size_t>(n_blks) * k_tb;
++    const int32_t* q8_qs_sub =
++        q8_qs + static_cast<std::size_t>(m_off) * static_cast<std::size_t>(n_blks) * 8u;
++    const float2* q8_ds_sub =
++        q8_ds + static_cast<std::size_t>(m_off) * static_cast<std::size_t>(n_blks);
++    const uint64_t wpol = l2::policy<Evict>();
++
++    float acc[BT][4];
++#pragma unroll
++    for (int bt = 0; bt < BT; ++bt) {
++        acc[bt][0] = 0.0f;
++        acc[bt][1] = 0.0f;
++        acc[bt][2] = 0.0f;
++        acc[bt][3] = 0.0f;
++    }
++
++    if (n_blks == 8) {
++        RawTile<Fmt> r0 = fetch_raw_tile<Fmt, Evict>(tp + 0u * k_tb, lane, gid, wpol);
++        RawTile<Fmt> r1 = fetch_raw_tile<Fmt, Evict>(tp + 1u * k_tb, lane, gid, wpol);
++        RawTile<Fmt> r2 = fetch_raw_tile<Fmt, Evict>(tp + 2u * k_tb, lane, gid, wpol);
++        RawTile<Fmt> r3 = fetch_raw_tile<Fmt, Evict>(tp + 3u * k_tb, lane, gid, wpol);
++        mma_raw_tile_step<Fmt, BT>(r0, q8_qs_sub, q8_ds_sub, 8, 0, loc_m, gid, gth, acc);
++        r0 = fetch_raw_tile<Fmt, Evict>(tp + 4u * k_tb, lane, gid, wpol);
++        mma_raw_tile_step<Fmt, BT>(r1, q8_qs_sub, q8_ds_sub, 8, 1, loc_m, gid, gth, acc);
++        r1 = fetch_raw_tile<Fmt, Evict>(tp + 5u * k_tb, lane, gid, wpol);
++        mma_raw_tile_step<Fmt, BT>(r2, q8_qs_sub, q8_ds_sub, 8, 2, loc_m, gid, gth, acc);
++        r2 = fetch_raw_tile<Fmt, Evict>(tp + 6u * k_tb, lane, gid, wpol);
++        mma_raw_tile_step<Fmt, BT>(r3, q8_qs_sub, q8_ds_sub, 8, 3, loc_m, gid, gth, acc);
++        r3 = fetch_raw_tile<Fmt, Evict>(tp + 7u * k_tb, lane, gid, wpol);
++        mma_raw_tile_step<Fmt, BT>(r0, q8_qs_sub, q8_ds_sub, 8, 4, loc_m, gid, gth, acc);
++        mma_raw_tile_step<Fmt, BT>(r1, q8_qs_sub, q8_ds_sub, 8, 5, loc_m, gid, gth, acc);
++        mma_raw_tile_step<Fmt, BT>(r2, q8_qs_sub, q8_ds_sub, 8, 6, loc_m, gid, gth, acc);
++        mma_raw_tile_step<Fmt, BT>(r3, q8_qs_sub, q8_ds_sub, 8, 7, loc_m, gid, gth, acc);
++    } else if (n_blks > 0) {
++        if constexpr (BT >= 2) {
++            for (int blk = 0; blk < n_blks; ++blk) {
++                const RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(
++                    tp + static_cast<std::size_t>(blk) * k_tb, lane, gid, wpol);
++                mma_raw_tile_step<Fmt, BT>(cur, q8_qs_sub, q8_ds_sub, n_blks, blk, loc_m, gid, gth,
++                                           acc);
++            }
++        } else {
++            RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(tp, lane, gid, wpol);
++            for (int blk = 0; blk < n_blks; ++blk) {
++                RawTile<Fmt> nxt{};
++                if (blk + 1 < n_blks) {
++                    nxt = fetch_raw_tile<Fmt, Evict>(tp + static_cast<std::size_t>(blk + 1) * k_tb,
++                                                     lane, gid, wpol);
++                }
++                mma_raw_tile_step<Fmt, BT>(cur, q8_qs_sub, q8_ds_sub, n_blks, blk, loc_m, gid, gth,
++                                           acc);
++                cur = nxt;
++            }
++        }
++    }
++
++    __shared__ float s_acc[4][8][32];
++    const int lr0 = wid_dt * 16 + gid;
++    const int lr1 = lr0 + 8;
++    const int d0 = qblk * 32 + lr0;
++    const int d1 = qblk * 32 + lr1;
++    const std::size_t hc_dim = static_cast<std::size_t>(group_dim) * 4u;
++    const std::size_t grp_off = static_cast<std::size_t>(wid_s) * static_cast<std::size_t>(group_dim);
++
++#pragma unroll
++    for (int bt = 0; bt < BT; ++bt) {
++        const int m_base = bt * 8;
++        const int lt0 = m_base + 2 * gth;
++        const int lt1 = lt0 + 1;
++        if (lt0 < loc_m) {
++            const __nv_bfloat16* nr = xn + static_cast<std::size_t>(m_off + lt0) * hc_dim + grp_off;
++            const float sig0 = 1.0f / (1.0f + expf(-round_bf16(acc[bt][0])));
++            const float sig2 = 1.0f / (1.0f + expf(-round_bf16(acc[bt][2])));
++            s_acc[wid_s][2 * gth][lr0] = sig0 * __bfloat162float(__ldg(nr + d0));
++            s_acc[wid_s][2 * gth][lr1] = sig2 * __bfloat162float(__ldg(nr + d1));
++        }
++        if (lt1 < loc_m) {
++            const __nv_bfloat16* nr = xn + static_cast<std::size_t>(m_off + lt1) * hc_dim + grp_off;
++            const float sig1 = 1.0f / (1.0f + expf(-round_bf16(acc[bt][1])));
++            const float sig3 = 1.0f / (1.0f + expf(-round_bf16(acc[bt][3])));
++            s_acc[wid_s][2 * gth + 1][lr0] = sig1 * __bfloat162float(__ldg(nr + d0));
++            s_acc[wid_s][2 * gth + 1][lr1] = sig3 * __bfloat162float(__ldg(nr + d1));
++        }
++        __syncthreads();
++
++        const int lt = m_base + wid;
++        if (lt < loc_m) {
++            const float mix = (s_acc[0][wid][lane] + s_acc[1][wid][lane]) +
++                              (s_acc[2][wid][lane] + s_acc[3][wid][lane]);
++            const uint16_t bf_bits = f32_to_bf16_bits(mix * 0.25f);
++            const int gm = m_off + lt;
++            const int d = qblk * 32 + lane;
++            out_bf16[static_cast<std::size_t>(gm) * static_cast<std::size_t>(group_dim) + d] =
++                bf_bits;
++            if (tap_out != nullptr) {
++                tap_out[static_cast<std::size_t>(gm) * tap_row_elems + tap_col_offset + d] = bf_bits;
++            }
++            if (q8_qs_out != nullptr) {
++                const std::size_t blk =
++                    static_cast<std::size_t>(gm) * static_cast<std::size_t>(group_dim >> 5) +
++                    static_cast<std::size_t>(qblk);
++                emit_q8_warp32(bf_bits, q8_qs_out, q8_ds_out, blk, lane);
++                emit_expert_pack_warp32(bf_bits, pack_qs, pack_ds, blk, lane);
++            }
++        }
++        if (bt + 1 < BT) __syncthreads();
++    }
++}
++
+ template <weights::DenseFormat Fmt, l2::Evict Evict,int M,int U>
+ __global__ void __launch_bounds__(256)
+ hc28(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
+@@ -1392,7 +1545,7 @@
+     acc[3] = fmaf(ds1, fmaf(dw1, static_cast<float>(s[3]), dm1 * static_cast<float>(h[3])), acc[3]);
+ }
+ 
+-template <weights::DenseFormat Fmt, l2::Evict Evict, int M, int U>
++template <weights::DenseFormat Fmt, l2::Evict Evict, int M, int U, bool Pack>
+ __global__ void __launch_bounds__(256, 2)
+ hcpair28(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
+          const float2* __restrict__ q8_ds, float* __restrict__ split_partial,
+@@ -1401,7 +1554,8 @@
+          float tail_scale, const uint8_t* __restrict__ up_tiles,
+          const __nv_bfloat16* __restrict__ xn, uint16_t* __restrict__ mix_out,
+          uint16_t* __restrict__ tap_out, std::size_t tap_row_elems, std::size_t tap_col_offset,
+-         int32_t* __restrict__ mix_qs_out, float2* __restrict__ mix_ds_out) {
++         int32_t* __restrict__ mix_qs_out, float2* __restrict__ mix_ds_out,
++         uint8_t* __restrict__ pack_qs, float* __restrict__ pack_ds) {
+     constexpr int silu_rows = 256;
+     const int bx = static_cast<int>(blockIdx.x);
+     const int sk = static_cast<int>(blockIdx.y);
+@@ -1596,6 +1750,7 @@
+         if (mix_qs_out != nullptr) {
+             const std::size_t blk = static_cast<std::size_t>(wid) * 64u + static_cast<std::size_t>(qblk);
+             emit_q8_warp32(bf_bits, mix_qs_out, mix_ds_out, blk, lane);
++            if constexpr (Pack) emit_expert_pack_warp32(bf_bits, pack_qs, pack_ds, blk, lane);
+         }
+     }
+ }
+@@ -2401,13 +2556,28 @@
+ 
+ void s8tc_gated_mix_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
+                        const __nv_bfloat16* xn, uint16_t* out_bf16, int32_t* q8_qs_out,
+-                       float2* q8_ds_out, const GatedMixSpec& spec, bool use_l2, Stream stream) {
++                       float2* q8_ds_out, const GatedMixSpec& spec, bool use_l2, Stream stream,
++                       uint8_t* pack_qs, float* pack_ds) {
+     SEPPIA_CHECK(w.layout == weights::DenseLayout::s8tc_16x32 && spec.groups == 4 &&
+                      (spec.group_dim % 32) == 0 && w.rows == spec.groups * spec.group_dim &&
+                      s8tc_supports_format(w.format),
+                  "dense::s8tc_gated_mix_q8: invalid descriptor");
+     int32_t* qs_o = spec.emit_q8 ? q8_qs_out : nullptr;
+     float2* ds_o = spec.emit_q8 ? q8_ds_out : nullptr;
++    if (spec.emit_q8 && pack_qs != nullptr && pack_ds != nullptr) {
++        SEPPIA_CHECK(w.format == weights::DenseFormat::q6_k && m <= 8,
++                     "dense::s8tc_gated_mix_q8: expert rows need Q6_K and at most 8 tokens");
++        l2::dispatch_evict(use_l2, [&](auto ev_c) {
++            s8tc_gated_mix_pack_kernel<weights::DenseFormat::q6_k, 1,
++                                       std::decay_t<decltype(ev_c)>::value>
++                <<<dim3(static_cast<unsigned>(spec.group_dim >> 5), 1u), 256, 0, stream>>>(
++                    static_cast<const uint8_t*>(w.data), q8_qs, q8_ds, xn, out_bf16,
++                    static_cast<uint16_t*>(spec.tap_out), spec.tap_row_elems, spec.tap_col_offset,
++                    qs_o, ds_o, spec.group_dim, w.cols, m, pack_qs, pack_ds);
++        });
++        CUDA_CHECK(cudaGetLastError());
++        return;
++    }
+     dispatch_s8tc_fmt(w.format, "dense::s8tc_gated_mix_q8: unsupported format", [&](auto fmt_c) {
+         launch_s8tc_gated_mix_fmt<std::decay_t<decltype(fmt_c)>::value>(
+             w, m, q8_qs, q8_ds, xn, out_bf16, qs_o, ds_o, spec, use_l2, stream);
+@@ -2460,7 +2630,9 @@
+                   const int32_t* q8_qs, const float2* q8_ds, float* split_partial,
+                   uint32_t* split_done, float* tail_out, int32_t* lo_qs, float2* lo_ds,
+                   const __nv_bfloat16* xn, uint16_t* out_bf16, int32_t* q8_qs_out,
+-                  float2* q8_ds_out, const SiluQ8Spec& ds, const GatedMixSpec& us, Stream stream) {
++                  float2* q8_ds_out, const SiluQ8Spec& ds, const GatedMixSpec& us, Stream stream,
++                  uint8_t* pack_qs, float* pack_ds) {
++    const bool pack = us.emit_q8 && pack_qs != nullptr && pack_ds != nullptr;
+     const dim3 grid(static_cast<unsigned>((down.rows + 31) >> 5), 16u);
+     const auto* wd = static_cast<const uint8_t*>(down.data);
+     const auto* wu = static_cast<const uint8_t*>(up.data);
+@@ -2468,15 +2640,21 @@
+     int32_t* qs_o = us.emit_q8 ? q8_qs_out : nullptr;
+     float2* ds_o = us.emit_q8 ? q8_ds_out : nullptr;
+     if (m == 4) {
+-        hcpair28<weights::DenseFormat::q8_0, l2::Evict::first, 4, 4><<<grid, 256, 0, stream>>>(
+-            wd, q8_qs, q8_ds, split_partial, split_done, tail_out, lo_qs, lo_ds, down.rows,
+-            ds.tail_rows, ds.pre_scale, ds.tail_scale, wu, xn, out_bf16, tap, us.tap_row_elems,
+-            us.tap_col_offset, qs_o, ds_o);
++        dispatch_bool(pack, [&](auto pack_c) {
++            hcpair28<weights::DenseFormat::q8_0, l2::Evict::first, 4, 4,
++                     std::decay_t<decltype(pack_c)>::value><<<grid, 256, 0, stream>>>(
++                wd, q8_qs, q8_ds, split_partial, split_done, tail_out, lo_qs, lo_ds, down.rows,
++                ds.tail_rows, ds.pre_scale, ds.tail_scale, wu, xn, out_bf16, tap,
++                us.tap_row_elems, us.tap_col_offset, qs_o, ds_o, pack_qs, pack_ds);
++        });
+     } else {
+-        hcpair28<weights::DenseFormat::q8_0, l2::Evict::first, 8, 1><<<grid, 256, 0, stream>>>(
+-            wd, q8_qs, q8_ds, split_partial, split_done, tail_out, lo_qs, lo_ds, down.rows,
+-            ds.tail_rows, ds.pre_scale, ds.tail_scale, wu, xn, out_bf16, tap, us.tap_row_elems,
+-            us.tap_col_offset, qs_o, ds_o);
++        dispatch_bool(pack, [&](auto pack_c) {
++            hcpair28<weights::DenseFormat::q8_0, l2::Evict::first, 8, 1,
++                     std::decay_t<decltype(pack_c)>::value><<<grid, 256, 0, stream>>>(
++                wd, q8_qs, q8_ds, split_partial, split_done, tail_out, lo_qs, lo_ds, down.rows,
++                ds.tail_rows, ds.pre_scale, ds.tail_scale, wu, xn, out_bf16, tap,
++                us.tap_row_elems, us.tap_col_offset, qs_o, ds_o, pack_qs, pack_ds);
++        });
+     }
+     CUDA_CHECK(cudaGetLastError());
+ }
+--- a/src/kernels/dense/s8tc_tiles.cuh
++++ b/src/kernels/dense/s8tc_tiles.cuh
+@@ -208,7 +208,8 @@
+ 
+ void s8tc_gated_mix_q8(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
+                        const __nv_bfloat16* xn, uint16_t* out_bf16, int32_t* q8_qs_out,
+-                       float2* q8_ds_out, const GatedMixSpec& spec, bool use_l2, Stream stream);
++                       float2* q8_ds_out, const GatedMixSpec& spec, bool use_l2, Stream stream,
++                       uint8_t* pack_qs = nullptr, float* pack_ds = nullptr);
+ 
+ void s8tc_silu_q8_fused(const weights::Dense& w, int m, const int32_t* q8_qs, const float2* q8_ds,
+                         float* split_partial, uint32_t* split_done, uint16_t* silu_bf16_out,
+@@ -222,7 +223,8 @@
+                   const int32_t* q8_qs, const float2* q8_ds, float* split_partial,
+                   uint32_t* split_done, float* tail_out, int32_t* lo_qs, float2* lo_ds,
+                   const __nv_bfloat16* xn, uint16_t* out_bf16, int32_t* q8_qs_out,
+-                  float2* q8_ds_out, const SiluQ8Spec& ds, const GatedMixSpec& us, Stream stream);
++                  float2* q8_ds_out, const SiluQ8Spec& ds, const GatedMixSpec& us, Stream stream,
++                  uint8_t* pack_qs = nullptr, float* pack_ds = nullptr);
+ 
+ void s8tc_swiglu_q8(const weights::Dense& w_gate, const weights::Dense& w_up, int m,
+                     const int32_t* q8_qs, const float2* q8_ds, float* split_partial,
+--- a/src/kernels/moe/moe.h
++++ b/src/kernels/moe/moe.h
+@@ -231,6 +231,13 @@
+         uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
+         const Shape& shape = {}, const float2* delta_gu = nullptr);
+ 
++// up() for activations that dense::expert_pack() already holds as INT8 rows. Same output bits (HF_K_UPFIX).
++bool can_up_packed(int m, const Expert& expert, const LaunchPolicy& policy,
++                   const Shape& shape) noexcept;
++void up_packed(const uint8_t* xq, const float* xd, int m, const int32_t* idx, const Expert& expert,
++               uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
++               const Shape& shape);
++
+ void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
+           const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
+           float* conv_hist_f32, const Workspace& ws, const LaunchPolicy& policy,
+--- a/src/kernels/moe/up.cu
++++ b/src/kernels/moe/up.cu
+@@ -667,6 +667,174 @@
+     pdl_trigger();
+ }
+ 
++// small27 / s17_up with the activations quantized once by the producer (HF_K_UPFIX).
++template <int kH, int kI, int kExperts, ExpertFormat k_fmt, bool k_split, bool k_softcap,
++          l2::Evict E, int M>
++__global__ void __launch_bounds__(k_up_cpasync_warps<k_fmt> * 32, 2)
++packed_up(const uint4* __restrict__ xq, const float* __restrict__ xd,
++          const int32_t* __restrict__ idx, const uint8_t* __restrict__ w,
++          uint16_t* __restrict__ out) {
++    static_assert(kH == 2048 && k_fmt == ExpertFormat::iq4_xs && (M == 4 || M == 8));
++    constexpr int m = M;
++    constexpr int k_warps = k_up_cpasync_warps<k_fmt>;
++    constexpr int k_blocks = kH / 32;
++    constexpr bool k_need_sum = k_q8_needs_sum<k_fmt>;
++    constexpr std::size_t k_rb = expert_row_bytes(k_fmt, kH);
++    constexpr int k_sw_words = static_cast<int>(k_rb / 4);
++    constexpr int k_full_passes = static_cast<int>(k_rb / 512);
++    constexpr int k_tail = static_cast<int>((k_rb % 512) / 16);
++
++    __shared__ int4 q_qs[M][132];
++    __shared__ float q_d[M][k_blocks];
++    __shared__ Q8SumBuf<k_need_sum, k_max_m, k_blocks> q_sum;
++    alignas(16) __shared__ uint32_t s_w[k_warps][k_sw_words];
++    __shared__ float s_gate[k_warps][M];
++    __shared__ int uexp[k_topk * k_max_m];
++    __shared__ uint64_t umask[k_topk * k_max_m];
++    __shared__ int nuniq;
++
++    const int tid = static_cast<int>(threadIdx.x);
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    const int sb_a = lane >> 3;
++    const int sb_b = 4 + sb_a;
++    const int l8 = lane & 7;
++    const uint64_t pol = l2::policy<E>();
++
++    pdl_wait();
++    if (warp == 0) {
++        auto* first_lo_slot = reinterpret_cast<uint8_t*>(s_w[0]);
++        auto* hi_for_lo = reinterpret_cast<uint32_t*>(s_w[1]);
++        compact_unique_warp0<kExperts>(idx, m * k_topk, uexp, umask, &nuniq, first_lo_slot,
++                                       hi_for_lo);
++    }
++    __syncthreads();
++
++    const int total_tasks = nuniq * kI;
++    const int ncta = static_cast<int>(gridDim.x);
++    const int cid = static_cast<int>(blockIdx.x);
++    const int stride = ncta * k_warps;
++
++    auto task_for_round = [&](int base) -> int {
++        const int rem = total_tasks - base;
++        if (rem >= stride) return base + cid * k_warps + warp;
++        const int per_cta = rem / ncta;
++        const int extra = rem - per_cta * ncta;
++        const int cta_cnt = per_cta + (cid < extra ? 1 : 0);
++        if (warp >= cta_cnt) return total_tasks;
++        return base + cid * per_cta + (cid < extra ? cid : extra) + warp;
++    };
++
++    auto cp_async_row = [&](std::size_t row_idx) {
++        const uint8_t* src_ptr = w + row_idx * k_rb;
++        uint8_t* dst_ptr = reinterpret_cast<uint8_t*>(s_w[warp]);
++#pragma unroll
++        for (int pass = 0; pass < k_full_passes; ++pass) {
++            const int off = pass * 512 + lane * 16;
++            l2::cp_async16<E>(dst_ptr + off, src_ptr + off, pol);
++        }
++        if constexpr (k_tail > 0) {
++            if (lane < k_tail) {
++                const int off = k_full_passes * 512 + lane * 16;
++                l2::cp_async16<E>(dst_ptr + off, src_ptr + off, pol);
++            }
++        }
++        cp_async_commit();
++    };
++    auto gate_row = [&](int task) -> std::size_t {
++        const int u = task / kI;
++        const int col = task - u * kI;
++        const std::size_t ebase = static_cast<std::size_t>(uexp[u]) * (2 * kI);
++        return k_split ? (ebase + col) : (ebase + 2 * col);
++    };
++
++    int task = task_for_round(0);
++    if (task < total_tasks) {
++        cp_async_row(gate_row(task));
++    }
++
++    // The mixing kernel already wrote these rows with the formula and byte order used by small27 and s17_up.
++    for (int i = tid; i < M * k_blocks * 2; i += k_warps * 32) {
++        const uint4 v = load_ro_u4(xq + i);
++        const int b = (i >> 1) & (k_blocks - 1);
++        q_qs[i / (2 * k_blocks)][(i & 1) * 68 + b] =
++            make_int4(static_cast<int>(v.x), static_cast<int>(v.y), static_cast<int>(v.z),
++                      static_cast<int>(v.w));
++    }
++    if (tid < M * k_blocks) q_d[tid / k_blocks][tid & (k_blocks - 1)] = __ldg(xd + tid);
++    __syncthreads();
++
++    auto warp_sum = [](float v) {
++#pragma unroll
++        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
++        return v;
++    };
++
++    for (int base = 0; task < total_tasks; base += stride) {
++        const int u = task / kI;
++        const int col = task - u * kI;
++        const std::size_t ebase = static_cast<std::size_t>(uexp[u]) * (2 * kI);
++        const std::size_t ur = k_split ? (ebase + kI + col) : (ebase + 2 * col + 1);
++        const uint64_t mask = umask[u];
++
++        cp_async_wait<0>();
++        __syncwarp();
++        const DecodedHalfRow<k_fmt> ga = decode_sb_lane<k_fmt>(s_w[warp], sb_a, l8);
++        const DecodedHalfRow<k_fmt> gb = decode_sb_lane<k_fmt>(s_w[warp], sb_b, l8);
++        __syncwarp();
++        cp_async_row(ur);
++
++        const unsigned rows = __ballot_sync(0xffffffffu, lane < M && ((mask >> (8 * (lane & 7))) & 255ull));
++        unsigned m_rem = rows;
++        while (m_rem != 0ull) {
++            const int mi = __ffs(m_rem) - 1;
++            m_rem &= m_rem - 1;
++            float acc = dot_half_lane<k_fmt>(ga, q_qs[mi][lane], q_qs[mi][68 + lane],
++                                             q_d[mi][lane], q_sum.v[k_need_sum ? mi : 0][lane]);
++            acc += dot_half_lane<k_fmt>(gb, q_qs[mi][32 + lane], q_qs[mi][100 + lane],
++                                        q_d[mi][32 + lane],
++                                        q_sum.v[k_need_sum ? mi : 0][32 + lane]);
++            const float dg = warp_sum(acc);
++            if (lane == 0) s_gate[warp][mi] = dg;
++        }
++
++        cp_async_wait<0>();
++        __syncwarp();
++        const DecodedHalfRow<k_fmt> ua = decode_sb_lane<k_fmt>(s_w[warp], sb_a, l8);
++        const DecodedHalfRow<k_fmt> ub = decode_sb_lane<k_fmt>(s_w[warp], sb_b, l8);
++        __syncwarp();
++        const int next_base = base + stride;
++        const int next_task = (next_base < total_tasks) ? task_for_round(next_base) : total_tasks;
++        if (next_task < total_tasks) {
++            cp_async_row(gate_row(next_task));
++        }
++
++        m_rem = rows;
++        while (m_rem != 0ull) {
++            const int mi = __ffs(m_rem) - 1;
++            m_rem &= m_rem - 1;
++            float acc = dot_half_lane<k_fmt>(ua, q_qs[mi][lane], q_qs[mi][68 + lane],
++                                             q_d[mi][lane], q_sum.v[k_need_sum ? mi : 0][lane]);
++            acc += dot_half_lane<k_fmt>(ub, q_qs[mi][32 + lane], q_qs[mi][100 + lane],
++                                        q_d[mi][32 + lane],
++                                        q_sum.v[k_need_sum ? mi : 0][32 + lane]);
++            const float du = warp_sum(acc);
++            if (lane == 0) {
++                const uint16_t bits =
++                    f32_to_bf16_bits(swiglu_act<k_softcap>(s_gate[warp][mi], du));
++                uint32_t km = static_cast<uint32_t>((mask >> (8 * mi)) & 0xFFu);
++                while (km != 0u) {
++                    const int k = __ffs(km) - 1;
++                    km &= km - 1u;
++                    out[(static_cast<std::size_t>(mi) * k_topk + k) * kI + col] = bits;
++                }
++            }
++        }
++        task = next_task;
++    }
++    pdl_trigger();
++}
++
+ template <int kH, int kI, int kExperts, ExpertFormat k_fmt, bool k_split, bool k_softcap,
+           l2::Evict E>
+ void launch_s17(const uint16_t* x_bf16, const int32_t* idx, const uint8_t* w,
+@@ -1193,6 +1361,32 @@
+     up_runtime(x_bf16, m, idx, expert, out_bf16, policy, shape, stream, delta_gu);
+ }
+ 
++bool can_up_packed(int m, const Expert& expert, const LaunchPolicy& policy,
++                   const Shape& shape) noexcept {
++    return (m == 4 || m == 8) && policy.sms == 82 && policy.l2_evict_first && !policy.pdl &&
++           expert.w13 != nullptr && expert.w13_format == ExpertFormat::iq4_xs &&
++           expert.gate_up == GateUpLayout::split && shape.hidden == 2048 && shape.inter == 512 &&
++           shape.experts == 256 && shape.top_k == k_topk && !shape.softcap_act;
++}
++
++void up_packed(const uint8_t* xq, const float* xd, int m, const int32_t* idx, const Expert& expert,
++               uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
++               const Shape& shape) {
++    SEPPIA_CHECK(can_up_packed(m, expert, policy, shape), "moe::up_packed: unsupported call");
++    SEPPIA_CHECK(xq != nullptr && xd != nullptr && idx != nullptr && out_bf16 != nullptr,
++                 "moe::up_packed: null argument");
++    const auto* w = static_cast<const uint8_t*>(expert.w13);
++    dispatch_bool(m == 8, [&](auto wide_c) {
++        constexpr int k_m = std::decay_t<decltype(wide_c)>::value ? 8 : 4;
++        constexpr auto fn = packed_up<2048, 512, 256, ExpertFormat::iq4_xs, true, false,
++                                      l2::Evict::first, k_m>;
++        set_smem_carveout_once(fn, 100);
++        // 164 blocks, the grid both existing kernels use on 82 SMs at these widths.
++        CUDA_CHECK(pdl_launch(fn, dim3(164), dim3(640), 0, stream, false,
++                              reinterpret_cast<const uint4*>(xq), xd, idx, w, out_bf16));
++    });
++}
++
+ void dequant_experts(const void* codes, const void* scales, const float* factor,
+                      const int32_t* experts, int n, int rows, int cols,
+                      ExpertFormat format, uint16_t* out_bf16, cudaStream_t stream) {
+--- a/src/models/qwen4/forward.cpp
++++ b/src/models/qwen4/forward.cpp
+@@ -44,6 +44,19 @@
+     return e != nullptr && e[0] == '1' && e[1] == '\0';
+ }
+ 
++bool up_fix_on() noexcept {
++    static const bool on = kernel_switch("HF_K_UPFIX");
++    return on;
++}
++
++// Links the MLP mix of one layer to its expert kernel while the layer is emitted. want: the next mix
++// should write the expert rows. ready: it did, and nothing has changed them since.
++struct ExpertPackLink {
++    bool want = false;
++    bool ready = false;
++};
++thread_local ExpertPackLink pack_link;
++
+ bool hc_pair_on() noexcept {
+     static const bool on = kernel_switch("HF_K_HCPAIR");
+     return on;
+@@ -628,6 +641,9 @@
+     const bool use_fused_up =
+         kernels::dense::can_gemv_gated_mix(hc.up, tokens, hc_count, hidden);
+     const int lo_q8_slot = (use_fused_down || use_fused_up) ? 1 : 0;
++    const bool want_pack = std::exchange(pack_link.want, false) && emit_x_q8 && use_fused_up &&
++                           !c.is_measuring() &&
++                           kernels::dense::can_emit_expert_pack(hc.up, tokens, hc_count, hidden);
+     bool lo_q8 = false;
+     nn::Tensor<__nv_bfloat16> lo{nullptr, tokens, hc_lowrank};
+     if (hc_pair_on() && use_fused_down && use_fused_up && q8_xn && !c.is_measuring()) {
+@@ -644,6 +660,7 @@
+         mix.q8_in_slot = 1;
+         mix.q8_out_slot = 0;
+         mix.emit_q8 = emit_x_q8;
++        mix.emit_pack = want_pack;
+         if (taps != nullptr && num_taps > 0 && tap_slot >= 0 && tap_slot < num_taps) {
+             mix.tap_out = taps;
+             mix.tap_row_elems = static_cast<std::size_t>(num_taps) * hidden;
+@@ -653,6 +670,7 @@
+                                          tail_rows > 0 ? inject_out : nullptr, mixed.data,
+                                          cfg_.facts, cfg_.profile.precision.paths, c.stream)) {
+             x_q8_ready = emit_x_q8;
++            pack_link.ready = want_pack;
+             return mixed;
+         }
+     }
+@@ -711,6 +729,7 @@
+             spec.q8_in_slot = lo_q8_slot;
+             spec.q8_out_slot = 0;
+             spec.emit_q8 = emit_x_q8;
++            spec.emit_pack = want_pack;
+             if (taps != nullptr && num_taps > 0 && tap_slot >= 0 && tap_slot < num_taps) {
+                 spec.tap_out = taps;
+                 spec.tap_row_elems = static_cast<std::size_t>(num_taps) * hidden;
+@@ -719,6 +738,7 @@
+             kernels::dense::gemv_gated_mix(lo.data, xn.data, tokens, hc_lowrank, hc.up, spec,
+                                            lo_q8, mixed.data, cfg_.facts,
+                                            cfg_.profile.precision.paths, c.stream);
++            pack_link.ready = want_pack;
+         }
+         x_q8_ready = emit_x_q8;
+     } else {
+@@ -1572,8 +1592,14 @@
+                     exl3_ws.bytes, mpol, c.stream, shape);
+             } else {
+                 auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
+-                kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, mpol, c.stream,
+-                                 shape);
++                if (std::exchange(pack_link.ready, false)) {
++                    const kernels::dense::ExpertPack pack = kernels::dense::expert_pack();
++                    kernels::moe::up_packed(pack.qs, pack.ds, tokens, exec_idx, lw.moe.experts,
++                                            act_u16, mpol, c.stream, shape);
++                } else {
++                    kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, mpol,
++                                     c.stream, shape);
++                }
+ 
+                 kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
+                                             state_->moe_counters, state_->moe_counter_bytes};
+@@ -1696,8 +1722,15 @@
+         const bool want_mlp_q8 =
+             !is_prefill && any_dp4a_weight(tokens, {&lw.moe.shared_gate, &lw.moe.shared_up});
+         bool x_q8_ready = false;
++        pack_link = {};
++        pack_link.want = up_fix_on() && !is_prefill && !lw.moe.cache.active() &&
++                         kernels::moe::can_up_packed(
++                             tokens, lw.moe.experts,
++                             nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths),
++                             nn::moe_shape(model_));
+         auto x = run_hc_mix(c, lw.hc_mlp, hc_state, hc_norm, inj.data, hc_q8_valid, want_mlp_q8,
+                             nullptr, 0, -1, x_q8_ready);
++        pack_link.want = false;
+         bool next_q8 = false;
+         const edit::Visit mlp_edit = edit_plan_.mlp_at(layer_idx);
+         const bool cvec_project = mlp_edit.has_steer() && mlp_edit.steer_alpha < 0.0f;
+--- /dev/null
++++ b/tests/l0/kernels_uppack.cpp
+@@ -0,0 +1,275 @@
++// packed_up and its producers against small27 / s17_up, bit for bit (HF_K_UPFIX). Needs one CUDA GPU.
++#include "l0_common.h"
++
++#include "kernels/common/quant_blocks.cuh"
++#include "kernels/dense/dense.h"
++#include "kernels/moe/moe.h"
++#include "nn/moe.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <vector>
++
++using namespace seppia;
++using namespace seppia::test::l0;
++namespace dense = seppia::kernels::dense;
++namespace moe = seppia::kernels::moe;
++namespace kq = seppia::kernels;
++
++namespace {
++
++constexpr int k_hidden = 2048;
++constexpr int k_hc = 4 * k_hidden;
++constexpr int k_inter = 512;
++constexpr int k_alloc = 80;    // experts with weights. Indices stay below this.
++
++struct Tiles {
++    DeviceArray<uint8_t> buf;
++    weights::Dense w{};
++};
++
++template <class Block>
++std::vector<uint8_t> blocks(LockGen& gen, std::size_t n, float scale) {
++    std::vector<uint8_t> raw = gen.bytes(n * sizeof(Block));
++    auto* b = reinterpret_cast<Block*>(raw.data());
++    for (std::size_t i = 0; i < n; ++i) b[i].d = f32_to_f16(gen.unit() * scale);
++    return raw;
++}
++
++template <class Block>
++Tiles make_tiles(LockGen& gen, int rows, int cols, int block_cols, weights::DenseFormat fmt,
++                 float scale, Stream s) {
++    DeviceArray<uint8_t> src(
++        blocks<Block>(gen, static_cast<std::size_t>(rows) * (cols / block_cols), scale));
++    Tiles t;
++    t.buf = DeviceArray<uint8_t>(dense::s8tc_matrix_bytes(fmt, rows, cols));
++    dense::repack_to_s8tc(src.get(), fmt, rows, cols, t.buf.get(), s);
++    cuda::sync_download(s);
++    t.w.data = t.buf.get();
++    t.w.rows = rows;
++    t.w.cols = cols;
++    t.w.format = fmt;
++    t.w.layout = weights::DenseLayout::s8tc_16x32;
++    return t;
++}
++
++template <class T>
++std::vector<T> peek(const void* p, std::size_t n) {
++    std::vector<T> v(n);
++    CUDA_CHECK(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
++    return v;
++}
++
++// The formula of small27 on the host. IEEE single without contraction (see the l0 compile options).
++struct HostPack {
++    std::vector<uint8_t> qs;
++    std::vector<float> ds;
++};
++HostPack host_pack(const std::vector<uint16_t>& x) {
++    HostPack p{std::vector<uint8_t>(x.size()), std::vector<float>(x.size() / 32)};
++    for (std::size_t b = 0; b < p.ds.size(); ++b) {
++        float amax = 0.0f;
++        for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(bf16_to_f32(x[b * 32 + i])));
++        const volatile float rcp = amax > 0.0f ? 1.0f / amax : 0.0f;
++        const float inv = 127.0f * rcp;
++        p.ds[b] = amax * (1.0f / 127.0f);
++        for (int i = 0; i < 32; ++i) {
++            const int q = std::clamp(
++                static_cast<int>(std::nearbyintf(bf16_to_f32(x[b * 32 + i]) * inv)), -127, 127);
++            p.qs[b * 32 + 2 * (i & 15) + (i >> 4)] = static_cast<uint8_t>(q);
++        }
++    }
++    return p;
++}
++
++struct Experts {
++    DeviceArray<uint8_t> w13;
++    weights::Expert e{};
++};
++
++// Distinct experts per token, as top-k gives. pool sets how much the tokens overlap.
++std::vector<int32_t> routes(LockGen& gen, int m, int pool) {
++    std::vector<int32_t> idx;
++    for (int t = 0; t < m; ++t) {
++        std::vector<int32_t> ids(static_cast<std::size_t>(pool));
++        for (int i = 0; i < pool; ++i) ids[static_cast<std::size_t>(i)] = i;
++        for (int k = 0; k < 8; ++k) {
++            const auto j = k + static_cast<int>(gen.next() % static_cast<uint64_t>(pool - k));
++            std::swap(ids[static_cast<std::size_t>(k)], ids[static_cast<std::size_t>(j)]);
++            idx.push_back(ids[static_cast<std::size_t>(k)]);
++        }
++    }
++    return idx;
++}
++
++bool compare_up(const GpuContext& ctx, const Experts& ex, const uint16_t* x, int m,
++                const std::vector<int32_t>& idx, const char* what) {
++    const Stream s = ctx.stream.get();
++    const moe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
++    const moe::Shape shape{
++        .hidden = k_hidden, .inter = k_inter, .experts = 256, .top_k = 8, .softcap_act = false};
++    SEPPIA_TEST_CHECK(moe::can_up_packed(m, ex.e, pol, shape));
++    DeviceArray<int32_t> didx(idx);
++    const std::size_t n = static_cast<std::size_t>(m) * 8 * k_inter;
++    DeviceArray<uint16_t> a(n), b(n);
++    moe::up(x, m, didx.get(), ex.e, a.get(), pol, s, shape);
++    const dense::ExpertPack pack = dense::expert_pack();
++    moe::up_packed(pack.qs, pack.ds, m, didx.get(), ex.e, b.get(), pol, s, shape);
++    cuda::sync_download(s);
++    const bool ok = a.download() == b.download();
++    if (!ok) std::printf("uppack m=%d %s: outputs differ\n", m, what);
++    return ok;
++}
++
++// Consumer: rows made on the host, with many exact ties |v| = amax / 2, the case where the two rounding
++// formulas in the tree disagree.
++bool consumer(const GpuContext& ctx, LockGen& gen, const Experts& ex, int m, int pool) {
++    std::vector<uint16_t> x(static_cast<std::size_t>(m) * k_hidden);
++    for (std::size_t b = 0; b < x.size() / 32; ++b) {
++        const float amax = round_bf16_f32(std::ldexp(1.0f + std::fabs(gen.unit()), static_cast<int>(b % 9) - 4));
++        for (int i = 0; i < 32; ++i) {
++            const float v = i % 4 == 0 ? 0.5f * amax : round_bf16_f32(gen.unit() * amax);
++            x[b * 32 + i] = f32_to_bf16((gen.next() & 1) != 0 ? v : -v);
++        }
++        x[b * 32 + gen.next() % 32] = f32_to_bf16(amax);
++        if (b % 37 == 0) std::fill_n(x.begin() + static_cast<std::ptrdiff_t>(b * 32), 32, uint16_t{0});
++    }
++    const HostPack p = host_pack(x);
++    const dense::ExpertPack dst = dense::expert_pack();
++    CUDA_CHECK(cudaMemcpy(dst.qs, p.qs.data(), p.qs.size(), cudaMemcpyHostToDevice));
++    CUDA_CHECK(cudaMemcpy(dst.ds, p.ds.data(), p.ds.size() * 4, cudaMemcpyHostToDevice));
++    DeviceArray<uint16_t> dx(x);
++    return compare_up(ctx, ex, dx.get(), m, routes(gen, m, pool), "host rows");
++}
++
++// Producer: the mix must keep every old output and also write rows equal to the host formula.
++bool producer(const GpuContext& ctx, LockGen& gen, const Experts& ex, int m, bool pair) {
++    const Stream s = ctx.stream.get();
++    const Tiles down = make_tiles<kq::BlockQ8_0>(gen, 260, k_hc, 32, weights::DenseFormat::q8_0,
++                                                 2e-4f, s);
++    const Tiles up = make_tiles<kq::BlockQ6_K>(gen, k_hc, 256, 256, weights::DenseFormat::q6_k,
++                                               2e-5f, s);
++    const std::size_t um = static_cast<std::size_t>(m);
++    DeviceArray<uint16_t> xn(to_bf16(gen.vec(um * k_hc, 2.0f)));
++    DeviceArray<float> tail(um * 32);
++    dense::SiluQ8Spec ds{};
++    ds.silu_rows = 256;
++    ds.tail_rows = 4;
++    ds.pre_scale = 0.25f;
++    dense::GatedMixSpec us{};
++    us.groups = 4;
++    us.group_dim = k_hidden;
++    us.emit_q8 = true;
++    DeviceArray<uint16_t> out[2] = {DeviceArray<uint16_t>(um * k_hidden),
++                                    DeviceArray<uint16_t>(um * k_hidden)};
++    std::vector<uint32_t> qs[2], qd[2];
++    for (int packed : {0, 1}) {
++        us.emit_pack = packed == 1;
++        dense::prepare_q8_1(xn.get(), m, k_hc, false, s, 0);
++        if (packed == 1 && pair) {
++            SEPPIA_TEST_CHECK(dense::gemv_hc_pair(xn.get(), m, down.w, up.w, ds, us, tail.get(),
++                                                  out[1].get(), ctx.facts, ctx.paths, s));
++        } else {
++            dense::gemv_silu_q8(xn.get(), m, k_hc, down.w, ds, true, nullptr, tail.get(), ctx.facts,
++                                ctx.paths, s);
++            dense::gemv_gated_mix(nullptr, xn.get(), m, 256, up.w, us, true, out[packed].get(),
++                                  ctx.facts, ctx.paths, s);
++        }
++        cuda::sync_download(s);
++        const auto q = dense::q8_1_scratch(0);
++        qs[packed] = peek<uint32_t>(q.qs, um * k_hidden / 4);
++        qd[packed] = peek<uint32_t>(q.ds, um * (k_hidden / 32) * 2);
++    }
++    const auto x = out[1].download();
++    bool ok = x == out[0].download() && qs[0] == qs[1] && qd[0] == qd[1];
++    const HostPack p = host_pack(x);
++    const dense::ExpertPack pack = dense::expert_pack();
++    ok &= peek<uint8_t>(pack.qs, p.qs.size()) == p.qs && peek<float>(pack.ds, p.ds.size()) == p.ds;
++    if (m == 4 || m == 8) ok &= compare_up(ctx, ex, out[1].get(), m, routes(gen, m, 24), "mix rows");
++    std::printf("uppack producer m=%d pair=%d: %s\n", m, pair, ok ? "equal" : "DIFFERENT");
++    return ok;
++}
++
++// Mean time in one graph of 40 calls at a fixed number of distinct experts. For information only.
++void timing(const GpuContext& ctx, LockGen& gen, const Experts& ex, int m, int pool) {
++    const Stream s = ctx.stream.get();
++    const moe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
++    const moe::Shape shape{
++        .hidden = k_hidden, .inter = k_inter, .experts = 256, .top_k = 8, .softcap_act = false};
++    std::vector<int32_t> idx = routes(gen, m, pool);
++    std::vector<int32_t> uniq = idx;
++    std::sort(uniq.begin(), uniq.end());
++    uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
++    DeviceArray<int32_t> didx(idx);
++    DeviceArray<uint16_t> x(to_bf16(gen.vec(static_cast<std::size_t>(m) * k_hidden, 1.0f)));
++    DeviceArray<uint16_t> out(static_cast<std::size_t>(m) * 8 * k_inter);
++    const dense::ExpertPack pack = dense::expert_pack();
++    double us_of[2] = {0.0, 0.0};
++    for (int pass = 0; pass < 4; ++pass) {
++        const bool packed = pass == 1 || pass == 2;    // old, new, new, old
++        cudaGraph_t g = nullptr;
++        cudaGraphExec_t exec = nullptr;
++        CUDA_CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
++        for (int i = 0; i < 40; ++i) {
++            if (packed) {
++                moe::up_packed(pack.qs, pack.ds, m, didx.get(), ex.e, out.get(), pol, s, shape);
++            } else {
++                moe::up(x.get(), m, didx.get(), ex.e, out.get(), pol, s, shape);
++            }
++        }
++        CUDA_CHECK(cudaStreamEndCapture(s, &g));
++        CUDA_CHECK(cudaGraphInstantiate(&exec, g, 0));
++        cudaEvent_t a, b;
++        CUDA_CHECK(cudaEventCreate(&a));
++        CUDA_CHECK(cudaEventCreate(&b));
++        for (int i = 0; i < 20; ++i) CUDA_CHECK(cudaGraphLaunch(exec, s));
++        CUDA_CHECK(cudaEventRecord(a, s));
++        for (int i = 0; i < 50; ++i) CUDA_CHECK(cudaGraphLaunch(exec, s));
++        CUDA_CHECK(cudaEventRecord(b, s));
++        CUDA_CHECK(cudaStreamSynchronize(s));
++        float ms = 0.0f;
++        CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
++        us_of[packed] += 0.5 * ms * 1000.0 / (50 * 40);
++        CUDA_CHECK(cudaEventDestroy(a));
++        CUDA_CHECK(cudaEventDestroy(b));
++        CUDA_CHECK(cudaGraphExecDestroy(exec));
++        CUDA_CHECK(cudaGraphDestroy(g));
++    }
++    std::printf("uppack timing m=%d, %zu distinct experts: old %.2f us, packed %.2f us\n", m,
++                uniq.size(), us_of[0], us_of[1]);
++}
++
++}  // namespace
++
++int main() {
++    if (skip_without_gpu()) return seppia::test::k_skip_code;
++    return seppia::test::run("kernels_uppack", [] {
++        GpuContext ctx;
++        LockGen gen(20261223);
++        dense::q8_1_prewarm_scratch(ctx.stream.get());
++        ctx.sync();
++        Experts ex;
++        ex.w13 = DeviceArray<uint8_t>(blocks<kq::BlockIQ4_XS>(
++            gen, static_cast<std::size_t>(k_alloc) * 2 * k_inter * (k_hidden / 256), 2e-4f));
++        ex.e.w13 = ex.w13.get();
++        ex.e.w13_format = weights::ExpertFormat::iq4_xs;
++        ex.e.gate_up = weights::GateUpLayout::split;
++        bool ok = true;
++        for (int m : {4, 8}) {
++            for (int pool : {8, 12, 18, 24, 40, 80}) {
++                for (int i = 0; i < 8; ++i) ok &= consumer(ctx, gen, ex, m, pool);
++            }
++            for (int i = 0; i < 4; ++i) ok &= producer(ctx, gen, ex, m, true);
++        }
++        for (int m = 1; m <= 8; ++m) ok &= producer(ctx, gen, ex, m, false);
++        const moe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
++        const moe::Shape shape{
++            .hidden = k_hidden, .inter = k_inter, .experts = 256, .top_k = 8, .softcap_act = false};
++        for (int m : {1, 2, 3, 5, 6, 7}) SEPPIA_TEST_CHECK(!moe::can_up_packed(m, ex.e, pol, shape));
++        for (int m : {4, 8}) {
++            for (int pool : {8, 20, 40}) timing(ctx, gen, ex, m, pool);
++        }
++        SEPPIA_TEST_CHECK(ok);
++    });
++}
