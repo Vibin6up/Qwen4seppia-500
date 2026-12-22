@@ -3875,6 +3875,8 @@ class Agent(threading.Thread):
         if name == "run_tests":
             with self.load.slots:
                 result, text = run_visible(space.root)
+            # --tool-delay stands for a slow build or test suite: the agent waits while its server is free.
+            self.load.halt.wait(self.load.args.tool_delay)
             state["test_runs"] += 1
             return text
         try:
@@ -4200,6 +4202,7 @@ def run(args):
                         seed=args.seed, bank_sha=bank_sha(bank(args.seed)), kinds=args.kinds, same_order=args.same_order, model=args.model,
                         effort=args.effort, temperature=args.temperature, max_steps=args.max_steps, max_tokens=args.max_tokens,
                         max_context=args.max_context, task_timeout=args.task_timeout, max_retries=args.max_retries,
+                        tool_delay=args.tool_delay,
                         prefix_sha=bench.digest(json.dumps([SYSTEM, TOOLS]).encode()), wall_clock=time.time()))
         load.go()
     rows = [json.loads(line) for line in path.read_text().splitlines()]
@@ -4250,6 +4253,8 @@ def main(argv=None):
     one.add_argument("--timeout", type=positive(float), default=300, help="Seconds without data before a request fails")
     one.add_argument("--max-retries", type=int, default=120, help="Retries of one request after HTTP 503")
     one.add_argument("--sandboxes", type=positive(int), default=4, help="Sandboxes at the same time. Waiting for one counts as tool time")
+    one.add_argument("--tool-delay", type=float, default=0.0,
+                     help="Extra seconds for every run_tests call, as a slow build or test suite would take. Counts as tool time")
     one.add_argument("--skip-selfcheck", action="store_true", help="Skip the check of the first bank before the run")
     args = cli.parse_args(argv)
     try:

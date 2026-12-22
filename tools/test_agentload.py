@@ -351,6 +351,12 @@ class Loads(unittest.TestCase):
         self.assertEqual(s["window_s"], 1)
         self.assertEqual(s["verified_per_hour"], 3600 * sum(t["t1"] <= 1 for t in tasks))
 
+    def test_tool_delay_counts_as_tool_time(self):
+        tasks, _ = self.load([self.serve(solver())], "--tasks", "2", "--tool-delay", "0.3")
+        self.assertEqual(self.rows[0]["tool_delay"], 0.3)
+        self.assertTrue(all(t["test_runs"] >= 1 and t["tools_s"] >= 0.3 * t["test_runs"] for t in tasks), tasks)
+        self.assertEqual([t["failure"] for t in tasks], [None] * 2)
+
     def test_keep(self):
         tasks, _ = self.load([self.serve(solver())], "--tasks", "1", "--keep", str(self.folder / "kept"))
         kept = self.folder / "kept" / f"0000-{tasks[0]['task']}"
