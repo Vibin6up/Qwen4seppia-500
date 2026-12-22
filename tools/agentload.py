@@ -22,6 +22,9 @@ the visible tests but must fail the hidden ones. `selfcheck` proves all of this.
 A second try at failed tasks: `run --only OUT.jsonl --attempt 1 --total-budget SEC` takes the tasks that an ended
 run did not verify, with new sampling seeds, and gives each the time its first try left. tools/second_opinion.py
 compares such runs.
+
+Jobs on real library code: `run --bank BANK.json` takes them from a file of tools/realjobs.py, each once and in the order of
+the file. `--kinds debug,review` selects. Their rows also name category, size, package and `flags`.
 """
 import argparse
 import collections
@@ -49,6 +52,7 @@ import qualify
 from heldout import MASTER, outside_git
 
 KINDS = ("implement", "fix", "extend", "longedit")
+JOB_KINDS = ("debug", "review")     # Jobs on real code from a file of realjobs.py, with --bank
 FAILURES = ("hidden-fail", "step-limit", "tool-format", "test-timeouts", "context", "server-error", "timeout")
 UNCOUNTED = ("cutoff",)     # Stopped by the harness. Not a finished attempt by the model.
 
@@ -136,8 +140,8 @@ say("end", dict(bad=bad))
 '''
 
 
-def sandbox_command(source, hidden, code):
-    """The full bwrap argument list. The report explains each part."""
+def sandbox_command(source, hidden, code, masks=()):
+    """The full bwrap argument list. The report explains each part. `masks` are host paths under /usr that must look empty."""
     command = [BWRAP, "--unshare-user", "--unshare-ipc", "--unshare-pid", "--unshare-net", "--unshare-uts",
                "--unshare-cgroup", "--disable-userns", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
                "--clearenv", "--setenv", "PATH", "/usr/bin", "--setenv", "LC_ALL", "C.UTF-8",
@@ -147,16 +151,21 @@ def sandbox_command(source, hidden, code):
                "--ro-bind", str(source), "/src"]
     if hidden is not None:
         command += ["--ro-bind", str(hidden), "/hidden"]
+    for path in masks:
+        if os.path.isdir(path):
+            command += ["--size", "4096", "--tmpfs", path, "--remount-ro", path]
+        elif os.path.exists(path):
+            command += ["--ro-bind", "/dev/null", path]
     return command + ["--remount-ro", "/dev", "--remount-ro", "/", "--chdir", "/work", PYTHON, "-I", "-B", "-c", code]
 
 
-def sandbox_run(source, hidden=None, code=RUNNER, wall=WALL, limits=None, **config):
+def sandbox_run(source, hidden=None, code=RUNNER, wall=WALL, limits=None, masks=(), **config):
     """Run code on a folder. Returns {ok, ran, bad, skipped, stopped, output, seconds}."""
     nonce = secrets.token_hex(16)
     config = dict(LIMITS, **(limits or {}), nonce=nonce, hidden=hidden is not None, **config)
     start = time.monotonic()
     try:
-        proc = subprocess.Popen(sandbox_command(source, hidden, code), stdin=subprocess.PIPE,
+        proc = subprocess.Popen(sandbox_command(source, hidden, code, masks), stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     except OSError as error:
         raise SandboxError(f"cannot start {BWRAP}: {error}") from error
@@ -348,8 +357,8 @@ def write_tree(root, files):
         at.write_bytes(text.encode())
 
 
-def run_visible(root):
-    result = sandbox_run(root)
+def run_visible(root, masks=()):
+    result = sandbox_run(root, masks=masks)
     if not result["ran"] and not result["stopped"]:
         result.update(output="No tests were found.")
     text = shorten(result["output"].replace("/work/", "").strip())
@@ -358,14 +367,14 @@ def run_visible(root):
     return result, ("PASSED\n" if result["ok"] else "FAILED\n") + text
 
 
-def grade_files(files, hidden):
+def grade_files(files, hidden, masks=()):
     """Run the hidden tests on a fresh copy of the files. The count of tests must match exactly."""
     with tempfile.TemporaryDirectory(prefix="agentload-") as folder:
         copy, checks = Path(folder) / "copy", Path(folder) / "hidden"
         for root, part in ((copy, files), (checks, hidden)):
             root.mkdir()
             write_tree(root, part)
-        result = sandbox_run(copy, checks)
+        result = sandbox_run(copy, checks, masks=masks)
     expected = len(re.findall(r"^    def test_", hidden["hidden_checks.py"], re.M))
     result["ok"] = result["ok"] and result["ran"] == expected
     return result
@@ -385,6 +394,11 @@ class Task:
     hidden: dict = dataclasses.field(repr=False)
     solution: dict = dataclasses.field(repr=False)
     careless: dict = dataclasses.field(repr=False)
+
+    # Only the jobs of a --bank set these. Without annotations they are no fields, so the hashes of the other tasks stay.
+    masks = ()      # Host paths that the sandbox hides
+    tags = {}       # More labels for the result row
+    scan = None     # Looks for forbidden sources in a conversation
 
     @property
     def sha(self):
@@ -3877,7 +3891,7 @@ class Agent(threading.Thread):
 
     # One task
 
-    def tool(self, space, state, name, args):
+    def tool(self, space, state, name, args, masks=()):
         """The result text of one valid call."""
         if name == "finish":
             if time.monotonic() >= state["deadline"]:       # A test run earlier in the same reply used up the budget.
@@ -3886,7 +3900,7 @@ class Agent(threading.Thread):
             raise Stop("finish")
         if name == "run_tests":
             with self.load.slots:
-                result, text = run_visible(space.root)
+                result, text = run_visible(space.root, masks)
             # --tool-delay stands for a slow build or test suite: the agent waits while its server is free.
             self.load.halt.wait(self.load.args.tool_delay)
             state["test_runs"] += 1
@@ -3927,7 +3941,7 @@ class Agent(threading.Thread):
                 try:
                     for i, (call, verdict, args, text) in enumerate(verdicts):
                         call["id"] = call["id"] or f"call_{state['steps']}_{i}"
-                        content = self.tool(space, state, call["function"]["name"], args) if verdict == "parsed" else f"error: {text}"
+                        content = self.tool(space, state, call["function"]["name"], args, task.masks) if verdict == "parsed" else f"error: {text}"
                         results.append(dict(role="tool", tool_call_id=call["id"], content=content))
                 finally:
                     state["tools_s"] += time.monotonic() - began
@@ -3949,7 +3963,7 @@ class Agent(threading.Thread):
         state = dict(label=label, seed=seed, steps=0, deadline=min(ends, load.last), cutoff=load.last < ends,
                      prefill_s=0.0, decode_s=0.0, wait_s=0.0, model_s=0.0, tools_s=0.0, tokens_in=0, tokens_out=0, cached=0,
                      test_runs=0, test_timeouts=0, summary=None)
-        row = dict(type="task", **label, sha=task.sha, budget_s=limit, used_s=used, t0=load.now())
+        row = dict(type="task", **label, **task.tags, sha=task.sha, budget_s=limit, used_s=used, t0=load.now())
         messages = [dict(role="system", content=SYSTEM), dict(role="user", content=task.prompt)]
         with tempfile.TemporaryDirectory(prefix="task-", dir=load.work) as folder:
             space = Workspace(Path(folder) / "project", task.files)
@@ -3962,7 +3976,7 @@ class Agent(threading.Thread):
             graded = None
             if ended in ("finish", "step-limit", "tool-format", "test-timeouts"):
                 with load.slots:
-                    graded = grade_files(files, task.hidden)
+                    graded = grade_files(files, task.hidden, task.masks)
         verified = bool(graded and graded["ok"])
         failure = None if verified else "hidden-fail" if ended == "finish" else ended
         row.update(verified=verified, failure=failure, ended=ended,
@@ -3971,6 +3985,8 @@ class Agent(threading.Thread):
                    files_sha=bench.digest(json.dumps(files, sort_keys=True).encode()),
                    **{k: state[k] for k in ("steps", "prefill_s", "decode_s", "wait_s", "model_s", "tools_s", "tokens_in", "tokens_out",
                                             "cached", "test_runs", "test_timeouts", "summary")})
+        if task.scan:
+            row["flags"] = task.scan(messages)
         load.write(row)
         if args.keep:
             write_tree(args.keep / f"{order:04}-{task.id}", {
@@ -3982,9 +3998,12 @@ class Agent(threading.Thread):
 
 
 class Order:
-    """The fixed task order. Every block of four holds one task of each kind. Each pass uses a new bank."""
+    """The fixed task order. Every block of four holds one task of each kind. Each pass uses a new bank.
 
-    def __init__(self, seed, kinds=KINDS, only=None):
+    Jobs of a --bank keep the order of their file and are given out once."""
+
+    def __init__(self, seed, kinds=KINDS, only=None, jobs=None):
+        self.jobs = jobs
         self.seed, self.kinds, self.items, self.at, self.lock = seed, kinds, [], 0, threading.Lock()
         self.only = None if only is None else self.pick(only)
 
@@ -4004,6 +4023,8 @@ class Order:
         return out
 
     def plan(self, cycle):
+        if self.jobs is not None:
+            return [job for job in self.jobs if job.kind in self.kinds] if cycle == 0 else []
         rng, groups = random.Random(f"order:{self.seed}:{cycle}"), {kind: [] for kind in self.kinds}
         for task in bank(self.seed + cycle):
             if task.kind in groups:
@@ -4018,14 +4039,17 @@ class Order:
         return out
 
     def next(self):
-        """The next (order, cycle, task), or with a list of chosen tasks (order, cycle, task, used) and None at its end."""
+        """The next (order, cycle, task), or with a list of chosen tasks (order, cycle, task, used). None at the end of a list or --bank."""
         with self.lock:
             if self.only is not None:
                 self.at += 1
                 return self.only[self.at - 1] if self.at <= len(self.only) else None
             while self.at >= len(self.items):
                 cycle = self.items[-1][0] + 1 if self.items else 0
-                self.items += [(cycle, task) for task in self.plan(cycle)]
+                more = [(cycle, task) for task in self.plan(cycle)]
+                if not more:
+                    return None
+                self.items += more
             self.at += 1
             return self.at - 1, *self.items[self.at - 1]
 
@@ -4038,8 +4062,8 @@ class Load:
         self.lock, self.halt, self.slots = threading.Lock(), threading.Event(), threading.Semaphore(args.sandboxes)
         # With --same-order every port walks the whole order by itself, which makes two servers comparable.
         only = args.chosen["tasks"] if args.only else None
-        shared = Order(args.seed, args.kinds, only)
-        self.orders = {port: Order(args.seed, args.kinds, only) if args.same_order else shared for port in args.port}
+        shared = Order(args.seed, args.kinds, only, args.jobs)
+        self.orders = {port: Order(args.seed, args.kinds, only, args.jobs) if args.same_order else shared for port in args.port}
         self.taken, self.notes, self.fault = collections.Counter(), [], None
         self.start, self.last = time.monotonic(), math.inf
         self.window = args.duration
@@ -4148,7 +4172,7 @@ def summarize(rows, port=None):
         attempted=len(tried), verified=len(passed), pass_rate=len(passed) / len(tried) if tried else None,
         pass_interval=wilson(len(passed), len(tried)), cut_off=len(tasks) - len(tried), late=len(passed) - len(timely),
         failures={k: n for k in FAILURES if (n := sum(r["failure"] == k for r in tried))},
-        kinds={k: [sum(r["verified"] for r in part), len(part)] for k in KINDS if (part := [r for r in tried if r["kind"] == k])},
+        kinds={k: [sum(r["verified"] for r in part), len(part)] for k in KINDS + JOB_KINDS if (part := [r for r in tried if r["kind"] == k])},
         completion_tokens=sum(r["completion"] for r in done), completion_per_s=tokens / window if window else None,
         prompt_tokens=prompt, cached_share=sum(r["cached"] or 0 for r in done) / prompt if prompt else None,
         share={k[:-2]: x / wall for k, x in dict(parts, other_s=wall - sum(parts.values())).items()} if wall else {},
@@ -4257,19 +4281,24 @@ def write_bank(seed, out):
 
 
 def run(args):
-    if args.duration is None and args.tasks is None and not args.only:
-        raise ValueError("give --duration, --tasks or both, or --only")
+    if args.duration is None and args.tasks is None and not args.only and not args.bank:
+        raise ValueError("give --duration, --tasks or both, or --only or --bank")
     if args.attempt and not args.temperature:
         raise ValueError("--attempt changes the sampling seed, and at temperature 0 there is no sampling")
+    args.jobs = None
+    if args.bank:
+        import realjobs
+        args.jobs = realjobs.load(args.bank)
     args.chosen = unsolved(args.only, args.seed, args.kinds) if args.only else None
     if args.total_budget is not None and (not args.only or any(t.get("used_s") is None for t in args.chosen["tasks"])):
         raise ValueError("--total-budget needs --only with the time that each first try used")
     if args.only:
-        Order(args.seed, args.kinds, args.chosen["tasks"])      # Refuses a list from another bank before anything is written.
+        Order(args.seed, args.kinds, args.chosen["tasks"], args.jobs)      # Refuses a list from another bank before anything is written.
     if len(set(args.port)) != len(args.port):
         raise ValueError("every --port needs its own server")
     sandbox_selftest()
-    if not args.skip_selfcheck and selfcheck(args.seed, quiet=True):
+    if not args.skip_selfcheck and (selfcheck(args.seed, quiet=True) if args.jobs is None else
+                                    any(realjobs.check_job(job.job, job.masks) for job in args.jobs)):
         raise SandboxError("selfcheck failed, so no result could be trusted")
     path = outside_git(args.output)
     args.work = Path(args.work or path.parent).resolve()
@@ -4282,7 +4311,7 @@ def run(args):
     with path.open("x") as out:
         load = Load(args, out)
         load.write(dict(type="run", ports=args.port, agents=args.agents, duration=args.duration, tasks=args.tasks, grace=args.grace,
-                        seed=args.seed, bank_sha=bank_sha(bank(args.seed)), kinds=args.kinds, same_order=args.same_order, model=args.model,
+                        seed=args.seed, bank_sha=bank_sha(bank(args.seed) if args.jobs is None else args.jobs), bank=args.bank and str(args.bank), kinds=args.kinds, same_order=args.same_order, model=args.model,
                         effort=args.effort, temperature=args.temperature, max_steps=args.max_steps, max_tokens=args.max_tokens,
                         max_context=args.max_context, task_timeout=args.task_timeout, max_retries=args.max_retries,
                         tool_delay=args.tool_delay, attempt=args.attempt, total_budget=args.total_budget,
@@ -4326,7 +4355,9 @@ def main(argv=None):
     one.add_argument("--work", type=Path, help="Folder for workspaces. Default: next to the output")
     one.add_argument("--keep", type=Path, help="Empty or new folder that keeps every final workspace and conversation")
     one.add_argument("--seed", type=int, default=MASTER)
-    one.add_argument("--kinds", type=lambda s: s.split(","), default=list(KINDS), help="Comma-separated subset of " + ",".join(KINDS))
+    one.add_argument("--kinds", type=lambda s: s.split(","), help="Comma-separated subset of " + ",".join(KINDS) +
+                     ", or with --bank of " + ",".join(JOB_KINDS) + ". Default: all")
+    one.add_argument("--bank", type=Path, metavar="FILE", help="Take the jobs of this file of realjobs.py instead of the generated tasks, each once")
     one.add_argument("--attempt", type=int, default=0, help="Number of this try. Each number samples with other seeds. Tasks and order stay")
     one.add_argument("--only", type=Path, metavar="FILE",
                      help="Only the tasks that this ended run did not verify (its result file, or a list from second_opinion.py failures)")
@@ -4367,8 +4398,10 @@ def main(argv=None):
             failed = selfcheck(args.seed, args.cycles)
             print(f"{failed} tasks with problems, {args.cycles} bank(s) checked")
             return int(bool(failed))
-        if not set(args.kinds) <= set(KINDS):
-            cli.error(f"--kinds must come from {','.join(KINDS)}")
+        kinds = JOB_KINDS if args.bank else KINDS
+        args.kinds = args.kinds or list(kinds)
+        if not set(args.kinds) <= set(kinds):
+            cli.error(f"--kinds must come from {','.join(kinds)}")
         if args.attempt < 0:
             cli.error("--attempt counts from 0")
         if args.keep:

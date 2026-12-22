@@ -302,7 +302,7 @@ def analyse(banks):
             rows = [b for _, b in both]
             out.update(full=dict(share(rows), false_claims=false_claims(rows), **second_stage(rows)), table=paired(both))
         return out
-    kinds = [kind for kind in agentload.KINDS if any(row["kind"] == kind for bank in banks for row in bank.first.tasks.values())]
+    kinds = [kind for kind in agentload.KINDS + agentload.JOB_KINDS if any(row["kind"] == kind for bank in banks for row in bank.first.tasks.values())]
     base = banks[0]
     return dict(
         arms={what: run.name for what in ("first", "retry", "other", "full") if (run := getattr(base, what))},
