@@ -1,0 +1,98 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -572,6 +572,7 @@
+   seppia_add_test(cpu models_lora tests/cpu/models_lora.cpp seppia_lora_host)
+   seppia_add_test(cpu models_qwen4 tests/cpu/models_qwen4.cpp seppia_model_qwen4_host seppia_models_common_host seppia_gpu_host)
+   seppia_add_test(cpu qwen4_mtp_window tests/cpu/qwen4_mtp_window.cpp seppia_core_host)
++  seppia_add_test(cpu qwen4_wide_commit tests/cpu/qwen4_wide_commit.cpp seppia_core_host)
+   if(SEPPIA_ENABLE_CUDA)
+     seppia_add_test(cpu models_dflash2 tests/cpu/models_dflash2.cpp seppia_models_common)
+   else()
+--- a/src/models/qwen4/forward.cpp
++++ b/src/models/qwen4/forward.cpp
+@@ -17,6 +17,7 @@
+ #include "kernels/rope/rope.h"
+ #include "models/common/suffix.h"
+ #include "models/qwen4/kernels.h"
++#include "models/qwen4/wide_commit.h"
+ 
+ #include <cstdio>
+ #include <cuda_runtime.h>
+@@ -2059,11 +2060,14 @@
+         kernels_q4::ple_dilated_conv1d_commit(ws.ple_conv_in, state_->ple_conv, hc_dim, nullptr,
+                                               keep_tokens, stream_.get());
+     }
+-    if (keep_tokens < ws.total_tokens && state_->num_full > 0 &&
+-        state_->wide_qsa_tail_ckpt != nullptr) {
++    const WideQsaCommit qsa_commit = plan_wide_qsa_commit(
++        keep_tokens, ws.total_tokens, state_->num_full, state_->wide_qsa_tail_ckpt != nullptr);
++    if (qsa_commit.restore_tail) {
+         CUDA_CHECK(cudaMemcpyAsync(state_->qsa_tail_arena.data(), state_->wide_qsa_tail_ckpt,
+                                    state_->qsa_tail_arena.capacity_bytes(),
+                                    cudaMemcpyDeviceToDevice, stream_.get()));
++    }
++    if (qsa_commit.append) {
+         const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
+         const int idx_ratio =
+             model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
+--- /dev/null
++++ b/src/models/qwen4/wide_commit.h
+@@ -0,0 +1,29 @@
++#pragma once
++
++// Which sparse-attention index work a wide verification round owes at commit time.
++// The wide pass stashes the raw index keys and appends none of them, so every kept
++// token needs its entry here. A fully accepted round keeps all tokens and still owes
++// the append. Only the restore of the tail checkpoint depends on a rejection.
++
++namespace seppia::models::qwen4 {
++
++struct WideQsaCommit {
++    bool restore_tail;
++    bool append;
++};
++
++constexpr WideQsaCommit plan_wide_qsa_commit(int keep_tokens, int total_tokens, int num_full,
++                                             bool has_tail_checkpoint) noexcept {
++    const bool indexed = num_full > 0 && has_tail_checkpoint;
++    return {indexed && keep_tokens < total_tokens, indexed};
++}
++
++static_assert(plan_wide_qsa_commit(16, 16, 1, true).append,
++              "a fully accepted wide round must append its index entries");
++static_assert(!plan_wide_qsa_commit(16, 16, 1, true).restore_tail);
++static_assert(plan_wide_qsa_commit(3, 16, 1, true).append &&
++              plan_wide_qsa_commit(3, 16, 1, true).restore_tail);
++static_assert(!plan_wide_qsa_commit(16, 16, 0, true).append &&
++              !plan_wide_qsa_commit(16, 16, 1, false).append);
++
++}  // namespace seppia::models::qwen4
+--- /dev/null
++++ b/tests/cpu/qwen4_wide_commit.cpp
+@@ -0,0 +1,26 @@
++#include "models/qwen4/wide_commit.h"
++#include "test_support.h"
++
++int main() {
++    return seppia::test::run("qwen4_wide_commit", [] {
++        using seppia::models::qwen4::plan_wide_qsa_commit;
++
++        // Regression: a fully accepted wide round used to skip the index append.
++        for (const int n : {16, 32, 64, 128}) {
++            const auto full = plan_wide_qsa_commit(n, n, 3, true);
++            SEPPIA_TEST_CHECK(full.append);
++            SEPPIA_TEST_CHECK(!full.restore_tail);
++        }
++        // A rejection restores the tail checkpoint, then appends what was kept.
++        for (const int keep : {1, 2, 15}) {
++            const auto part = plan_wide_qsa_commit(keep, 16, 3, true);
++            SEPPIA_TEST_CHECK(part.append);
++            SEPPIA_TEST_CHECK(part.restore_tail);
++        }
++        // No full-attention layers or no checkpoint: there is no index to maintain.
++        SEPPIA_TEST_CHECK(!plan_wide_qsa_commit(16, 16, 0, true).append);
++        SEPPIA_TEST_CHECK(!plan_wide_qsa_commit(4, 16, 0, true).restore_tail);
++        SEPPIA_TEST_CHECK(!plan_wide_qsa_commit(16, 16, 3, false).append);
++        SEPPIA_TEST_CHECK(!plan_wide_qsa_commit(4, 16, 3, false).restore_tail);
++    });
++}
