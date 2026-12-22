@@ -1,0 +1,110 @@
+--- a/include/seppia/draft.h
++++ b/include/seppia/draft.h
+@@ -113,6 +113,8 @@
+ 
+     virtual int wide_draft_tokens(std::span<int32_t>, float) const noexcept { return 0; }
+     virtual void on_wide_round(int, int) noexcept {}
++    // Wide rounds may only write positions below end_pos.
++    virtual void set_wide_position_limit(int /*end_pos*/) noexcept {}
+ 
+     virtual void save_checkpoint(Stream stream) = 0;
+     virtual void restore_checkpoint(Stream stream) = 0;
+--- a/src/models/common/dflash2.cpp
++++ b/src/models/common/dflash2.cpp
+@@ -29,6 +29,7 @@
+ #include <cuda_runtime_api.h>
+ 
+ #include <algorithm>
++#include <limits>
+ #include <cmath>
+ #include <array>
+ #include <bit>
+@@ -720,9 +721,13 @@
+         return std::nullopt;
+     }
+ 
++    void set_wide_position_limit(int end_pos) noexcept override { wide_end_pos_ = end_pos; }
++
+     int lookup_tree_wide(std::span<int32_t> out_tokens) const noexcept {
+-        const int cap = static_cast<int>(
+-            std::min<std::size_t>(out_tokens.size(), static_cast<std::size_t>(wide_max_tokens_)));
++        const int cap = std::min(
++            draft::wide_tokens_below(wide_end_pos_, anchor_pos_),
++            static_cast<int>(std::min<std::size_t>(out_tokens.size(),
++                                                   static_cast<std::size_t>(wide_max_tokens_))));
+         if (cap < 15) return 0;
+         const int probe_cap = std::min(cap, draft::k_suffix_wide_max_tokens);
+         const draft::SuffixWideMatch m =
+@@ -791,6 +796,7 @@
+                             Stream stream) override {
+         const int32_t anchor_arr[1] = {draft::sanitize_token_id(anchor_token, placeholder_id_)};
+         suffix_.append(token_pos, anchor_arr);
++        anchor_pos_ = token_pos;
+         if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
+             std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
+             const int wide_k = lookup_tree_wide(wide_probe);
+@@ -843,6 +849,7 @@
+         SEPPIA_CHECK(!verified_tokens.empty(),
+                      "draft::hybrid_dflash2::advance: verified_tokens is empty");
+         suffix_.append(first_verified_pos, verified_tokens);
++        anchor_pos_ = first_verified_pos + static_cast<int>(verified_tokens.size()) - 1;
+         if (tree_mode_enabled_ && inner_.supports_tree_mode()) {
+             std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
+             const int wide_k = lookup_tree_wide(wide_probe);
+@@ -901,6 +908,8 @@
+ 
+   private:
+     int tree_wide_win_ = 8;
++    int wide_end_pos_ = std::numeric_limits<int>::max();
++    int anchor_pos_ = 0;
+ 
+     // Adaptive source choice in linear (non-tree) mode: suffix overrides replace the DFlash2 draft,
+     // which wins big on verbatim copies but loses when the context repeats structure with new values
+--- a/src/models/common/suffix.h
++++ b/src/models/common/suffix.h
+@@ -172,6 +172,11 @@
+     }
+ }
+ 
++// Draft tokens a wide round may propose if the anchor and the draft must stay below end_pos.
++constexpr int wide_tokens_below(int end_pos, int anchor_pos) noexcept {
++    return std::max(0, end_pos - anchor_pos - 1);
++}
++
+ constexpr int wide_max_tokens(bool max_tokens_explicit, int max_tokens) noexcept {
+     if (!max_tokens_explicit) return k_suffix_wide_max_tokens;
+     return std::min(max_tokens, k_suffix_wide_max_tokens);
+--- a/src/models/qwen4/spec.cpp
++++ b/src/models/qwen4/spec.cpp
+@@ -659,6 +659,9 @@
+         marks->open();
+         marks->mark(RoundMarks::draft_begin, stream_.get());
+     }
++    // Wide rounds stay in the dense range, where attention does not use the block index.
++    const int idx_budget = model_.indexer_budget > 0 ? model_.indexer_budget : k_idx_budget;
++    drafter.set_wide_position_limit(idx_budget);
+     drafter.set_sampling(sampler.params.top_k, sampler.params.top_p);
+     draft::Proposal prop = drafter.propose(anchor, pos, sampler.params.temperature,
+                                            next_draft_seed(), stream_.get());
+@@ -709,7 +712,8 @@
+         int wide_k = 0;
+         if (can_wide_verify) {
+             const int wide_cap = std::min({draft::k_suffix_wide_max_tokens, wide_chunk_cap - 1,
+-                                           rem_ctx - 1, rem_gen - 1});
++                                           rem_ctx - 1, rem_gen - 1,
++                                           draft::wide_tokens_below(idx_budget, round_pos)});
+             if (wide_cap >= k_max_decode_m) {
+                 wide_k = drafter.wide_draft_tokens(
+                     std::span<int32_t>(batch_tokens.data() + 1, static_cast<std::size_t>(wide_cap)),
+--- a/tests/cpu/draft_suffix.cpp
++++ b/tests/cpu/draft_suffix.cpp
+@@ -678,6 +678,9 @@
+ 
+     SEPPIA_TEST_EQ(draft::wide_max_tokens(false, 4), draft::k_suffix_wide_max_tokens);
+     SEPPIA_TEST_EQ(draft::wide_max_tokens(true, 4), 4);
++    SEPPIA_TEST_EQ(draft::wide_tokens_below(2048, 2032), 15);
++    SEPPIA_TEST_EQ(draft::wide_tokens_below(2048, 2047), 0);
++    SEPPIA_TEST_EQ(draft::wide_tokens_below(2048, 9000), 0);
+     SEPPIA_TEST_EQ(draft::wide_max_tokens(true, 24), 24);
+     SEPPIA_TEST_EQ(draft::wide_max_tokens(true, 256), draft::k_suffix_wide_max_tokens);
+ 

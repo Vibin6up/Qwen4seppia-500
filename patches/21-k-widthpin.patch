@@ -1,6 +1,6 @@
 --- a/src/models/common/dflash2_kernels.cu
 +++ b/src/models/common/dflash2_kernels.cu
-@@ -111,9 +111,21 @@
+@@ -113,9 +113,21 @@
      set24<<<1,1,0,st>>>(param24,1);g->launch(st);set24<<<1,1,0,st>>>(param24,0);++redos24;
   }
  }
@@ -37,7 +37,7 @@
  namespace seppia::models::qwen4 {
  namespace {
  
-@@ -1821,7 +1825,7 @@
+@@ -1822,7 +1826,7 @@
              stage_ple_from_history(tok_span);
              state_->ple_ready_event.wait(stream_.get());
          }

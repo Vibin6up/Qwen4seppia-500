@@ -1,6 +1,6 @@
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -621,6 +621,7 @@
+@@ -622,6 +622,7 @@
      seppia_add_test(l0 models_lora_fold tests/l0/models_lora_fold.cpp seppia_lora seppia_gpu_cuda)
      seppia_add_test(l0 kernels_dense_gemv tests/l0/kernels_dense_gemv.cpp seppia_kernels_dense seppia_gpu_cuda seppia_models_common_host)
      seppia_add_test(l0 kernels_hcpair tests/l0/kernels_hcpair.cpp seppia_kernels_dense seppia_gpu_cuda)
@@ -658,7 +658,7 @@
          }
          x_q8_ready = emit_x_q8;
      } else {
-@@ -1572,8 +1592,14 @@
+@@ -1573,8 +1593,14 @@
                      exl3_ws.bytes, mpol, c.stream, shape);
              } else {
                  auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
@@ -675,7 +675,7 @@
  
                  kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
                                              state_->moe_counters, state_->moe_counter_bytes};
-@@ -1696,8 +1722,15 @@
+@@ -1697,8 +1723,15 @@
          const bool want_mlp_q8 =
              !is_prefill && any_dp4a_weight(tokens, {&lw.moe.shared_gate, &lw.moe.shared_up});
          bool x_q8_ready = false;
