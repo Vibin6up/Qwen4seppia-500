@@ -1,0 +1,1801 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -574,6 +574,7 @@
+   seppia_add_test(cpu qwen4_mtp_window tests/cpu/qwen4_mtp_window.cpp seppia_core_host)
+   seppia_add_test(cpu scorer_files tests/cpu/scorer_files.cpp seppia_core_host)
+   seppia_add_test(cpu qwen4_wide_commit tests/cpu/qwen4_wide_commit.cpp seppia_core_host)
++  seppia_add_test(cpu hftrace tests/cpu/hftrace.cpp seppia_core_host nlohmann_json::nlohmann_json)
+   if(SEPPIA_ENABLE_CUDA)
+     seppia_add_test(cpu models_dflash2 tests/cpu/models_dflash2.cpp seppia_models_common)
+   else()
+--- /dev/null
++++ b/src/core/hftrace.h
+@@ -0,0 +1,634 @@
++#pragma once
++
++// Optional request and round diagnostics. Everything is off unless an environment switch is set,
++// except the HFPATH line, which reports once when a request cannot use the fast verification paths.
++//
++//   HF_TRACE=1         one "HFTRACE {json}" line per request: lifecycle timestamps
++//   HF_ROUNDS=1        one "HFROUNDS {json}" line per request: a record of every verification round
++//   HF_ROUND_EVENTS=1  implies HF_ROUNDS and adds GPU phase times from CUDA events
++//
++// Output goes to stderr. Records are collected in preallocated memory and printed by the scheduler
++// thread after the request has finished. HFROUNDS holds token ids, so use synthetic prompts only.
++// No CUDA types here: this header is shared by host-only and CUDA translation units.
++
++#include <algorithm>
++#include <charconv>
++#include <chrono>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <memory>
++#include <string>
++#include <string_view>
++#include <type_traits>
++
++namespace seppia::hftrace {
++
++inline bool switch_on(const char* name) noexcept {
++    const char* v = std::getenv(name);
++    return v != nullptr && v[0] == '1' && v[1] == '\0';
++}
++
++// Read once, during static initialisation.
++inline const bool k_trace = switch_on("HF_TRACE");
++inline const bool k_events = switch_on("HF_ROUND_EVENTS");
++inline const bool k_rounds = switch_on("HF_ROUNDS") || k_events;
++
++inline int64_t now_ns() noexcept {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++               std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++}
++
++// Ordinal of the engine request being served. Written by the single engine thread.
++inline uint32_t g_request = 0;
++
++// ---- JSON helpers ----
++
++inline void put_int(std::string& s, int64_t v) {
++    char b[24];
++    s.append(b, std::to_chars(b, b + sizeof(b), v).ptr);
++}
++inline void put_uint(std::string& s, uint64_t v) {
++    char b[24];
++    s.append(b, std::to_chars(b, b + sizeof(b), v).ptr);
++}
++inline void put_float(std::string& s, double v) {
++    if (!std::isfinite(v)) {
++        s += "null";
++        return;
++    }
++    char b[32];
++    s.append(b, static_cast<std::size_t>(std::snprintf(b, sizeof(b), "%.5g", v)));
++}
++inline void put_key(std::string& s, std::string_view key) {
++    if (s.back() != '{') s += ',';
++    s += '"';
++    s += key;
++    s += "\":";
++}
++// Keys and values passed here are fixed names or generated ids. Nothing needs escaping.
++inline void field_str(std::string& s, std::string_view key, std::string_view v) {
++    put_key(s, key);
++    s += '"';
++    s += v;
++    s += '"';
++}
++inline void field_int(std::string& s, std::string_view key, int64_t v) {
++    put_key(s, key);
++    put_int(s, v);
++}
++inline void field_float(std::string& s, std::string_view key, double v) {
++    put_key(s, key);
++    put_float(s, v);
++}
++inline void field_bool(std::string& s, std::string_view key, bool v) {
++    put_key(s, key);
++    s += v ? "true" : "false";
++}
++inline void write_line(std::string& s) {
++    s += '\n';
++    std::fwrite(s.data(), 1, s.size(), stderr);
++}
++
++// ---- HFPATH: why a request cannot use tree or wide verification ----
++
++struct FastPath {
++    bool tree = false;    // supports_tree_verify, or false where speculation is not used at all
++    bool wide = false;    // can_wide_verify
++    bool has_drafter = true;
++    bool ctx_room = true;
++    bool forced = false;
++    bool spec_buffers = true;
++    bool drafter_tree = true;
++    bool embed_on_host = false;
++    bool ple_mapped = true;
++    bool kv_sealed = false;
++    bool kv_tree_format = true;
++    bool penalties = false;
++    bool logit_bias = false;
++    bool head_kernel = true;
++    bool wide_chunk = true;
++    bool constraint_active = false;
++    bool mid_request = false;    // the constraint became active after decoding had started
++    int max_top_k = 64;
++    float temperature = 0.0f;
++    int top_k = 0;
++    float top_p = 1.0f;
++    float min_p = 0.0f;
++    float presence_penalty = 0.0f;
++    float frequency_penalty = 0.0f;
++    float repeat_penalty = 1.0f;
++    std::size_t bias_count = 0;
++};
++
++// Empty when both paths are available and no constraint is active.
++inline std::string fast_path_reasons(const FastPath& f) {
++    std::string r;
++    const auto add = [&](bool hit, std::string_view name) {
++        if (!hit) return;
++        if (!r.empty()) r += ',';
++        r += '"';
++        r += name;
++        r += '"';
++    };
++    add(!f.has_drafter, "no_drafter");
++    add(!f.ctx_room, "context_nearly_full");
++    add(f.forced, "forced_tokens");
++    add(!f.spec_buffers, "spec_buffers_missing");
++    add(!f.drafter_tree, "drafter_no_tree");
++    add(f.embed_on_host, "embed_on_host");
++    add(!f.ple_mapped, "ple_not_mapped");
++    add(f.kv_sealed, "kv_sealed");
++    add(!f.kv_sealed && !f.kv_tree_format, "kv_format");
++    add(f.penalties, "penalties");
++    add(f.logit_bias, "logit_bias");
++    add(f.temperature > 0.0f && f.top_k < 1, "top_k_unset");
++    add(f.temperature > 0.0f && f.top_k > f.max_top_k, "top_k_too_large");
++    add(!f.head_kernel, "head_kernel_unsupported");
++    add(!f.wide_chunk, "prefill_chunk_too_small");
++    add(f.constraint_active, "constraint_active");
++    if (r.empty() && !(f.tree && f.wide)) add(true, "unknown");
++    return r;
++}
++
++inline std::string fast_path_line(uint32_t request, const FastPath& f) {
++    std::string s = "HFPATH {";
++    field_int(s, "req", request);
++    field_bool(s, "tree", f.tree);
++    field_bool(s, "wide", f.wide);
++    field_str(s, "when", f.mid_request ? "mid_request" : "start");
++    put_key(s, "reasons");
++    s += '[';
++    s += fast_path_reasons(f);
++    s += ']';
++    field_float(s, "temperature", f.temperature);
++    field_int(s, "top_k", f.top_k);
++    field_float(s, "top_p", f.top_p);
++    field_float(s, "min_p", f.min_p);
++    field_float(s, "presence_penalty", f.presence_penalty);
++    field_float(s, "frequency_penalty", f.frequency_penalty);
++    field_float(s, "repeat_penalty", f.repeat_penalty);
++    field_int(s, "logit_bias", static_cast<int64_t>(f.bias_count));
++    s += '}';
++    return s;
++}
++
++template <class SamplingT>
++void copy_sampling(FastPath& f, const SamplingT& s) {
++    f.temperature = s.temperature;
++    f.top_k = s.top_k.value_or(0);
++    f.top_p = s.top_p;
++    f.min_p = s.min_p;
++    f.presence_penalty = s.presence_penalty;
++    f.frequency_penalty = s.frequency_penalty;
++    f.repeat_penalty = s.repeat_penalty;
++    f.bias_count = s.logit_bias.size();
++    f.penalties = s.has_penalties();
++    f.logit_bias = !s.logit_bias.empty();
++}
++
++inline void report_fast_path(const FastPath& f) {
++    std::string s = fast_path_line(g_request, f);
++    write_line(s);
++}
++
++// ---- HFTRACE: request lifecycle ----
++
++// Times are steady_clock nanoseconds, 0 when the point was not reached. The HTTP thread writes the
++// first and last groups, the engine thread the middle one. The job queue orders the hand-overs.
++struct ReqTrace {
++    int64_t recv = 0, parsed = 0, render_begin = 0, render_end = 0, validated = 0, grammar = 0;
++    int64_t queued = 0;
++
++    int64_t started = 0, lookup = 0, parked = 0, state_ready = 0, prefill_end = 0;
++    int64_t first_token = 0, first_round = 0, last_token = 0, decode_end = 0, end_sync = 0;
++    int64_t engine_done = 0;
++    int64_t emit_ns = 0, emit_max_ns = 0;
++    int32_t prefill_part[3] = {0, 0, 0};
++    int prefill_parts = 0;
++    uint32_t request = 0;
++    int reused = 0, prefilled = 0, generated = 0, rounds = 0, accepted = 0;
++    std::string_view reuse = "none", finish = "none";
++
++    int64_t picked = 0, first_write = 0, first_content = 0, last_write = 0, done = 0;
++    int64_t write_ns = 0, write_max_ns = 0, write_count = 0, write_bytes = 0;
++    std::size_t body_bytes = 0, prompt_bytes = 0, prompt_tokens = 0;
++    bool stream = false, disconnected = false;
++
++    void part(std::size_t tokens) noexcept {
++        if (prefill_parts < 3) prefill_part[prefill_parts++] = static_cast<int32_t>(tokens);
++    }
++};
++
++// Trace of the request this HTTP thread is parsing. Null when HF_TRACE is off.
++inline ReqTrace* http() noexcept {
++    if (!k_trace) return nullptr;
++    thread_local ReqTrace t;
++    return &t;
++}
++// Trace of the job the engine thread is running. Null when HF_TRACE is off.
++inline thread_local ReqTrace* tl_job = nullptr;
++struct JobScope {
++    explicit JobScope(ReqTrace* t) noexcept { tl_job = t; }
++    ~JobScope() { tl_job = nullptr; }
++    JobScope(const JobScope&) = delete;
++    JobScope& operator=(const JobScope&) = delete;
++};
++inline void mark(ReqTrace* t, int64_t ReqTrace::*point) noexcept {
++    if (t != nullptr) t->*point = now_ns();
++}
++
++inline std::string request_line(const ReqTrace& t, std::string_view id) {
++    std::string s = "HFTRACE {";
++    field_int(s, "v", 1);
++    field_int(s, "req", t.request);
++    field_str(s, "id", id);
++    field_bool(s, "stream", t.stream);
++    field_bool(s, "disconnected", t.disconnected);
++    field_int(s, "body_bytes", static_cast<int64_t>(t.body_bytes));
++    field_int(s, "prompt_bytes", static_cast<int64_t>(t.prompt_bytes));
++    field_int(s, "prompt_tokens", static_cast<int64_t>(t.prompt_tokens));
++    field_str(s, "reuse", t.reuse);
++    field_int(s, "reused", t.reused);
++    field_int(s, "prefilled", t.prefilled);
++    put_key(s, "prefill_parts");
++    s += '[';
++    for (int i = 0; i < t.prefill_parts; ++i) {
++        if (i) s += ',';
++        put_int(s, t.prefill_part[i]);
++    }
++    s += ']';
++    field_int(s, "generated", t.generated);
++    field_int(s, "rounds", t.rounds);
++    field_int(s, "accepted", t.accepted);
++    field_str(s, "finish", t.finish);
++    // Absolute monotonic time of the first point, then every point relative to it.
++    field_int(s, "t0_us", t.recv / 1000);
++    put_key(s, "us");
++    s += '{';
++    const auto at = [&](std::string_view key, int64_t ns) {
++        put_key(s, key);
++        if (ns == 0) s += "null";
++        else put_int(s, (ns - t.recv) / 1000);
++    };
++    at("recv", t.recv);
++    at("parsed", t.parsed);
++    at("render_begin", t.render_begin);
++    at("render_end", t.render_end);
++    at("validated", t.validated);
++    at("grammar", t.grammar);
++    at("queued", t.queued);
++    at("started", t.started);
++    at("lookup", t.lookup);
++    at("parked", t.parked);
++    at("state_ready", t.state_ready);
++    at("prefill_end", t.prefill_end);
++    at("first_token", t.first_token);
++    at("first_round", t.first_round);
++    at("last_token", t.last_token);
++    at("decode_end", t.decode_end);
++    at("end_sync", t.end_sync);
++    at("engine_done", t.engine_done);
++    at("picked", t.picked);
++    at("first_write", t.first_write);
++    at("first_content", t.first_content);
++    at("last_write", t.last_write);
++    at("done", t.done);
++    s += '}';
++    field_int(s, "emit_us", t.emit_ns / 1000);
++    field_int(s, "emit_max_us", t.emit_max_ns / 1000);
++    field_int(s, "writes", t.write_count);
++    field_int(s, "write_bytes", t.write_bytes);
++    field_int(s, "write_us", t.write_ns / 1000);
++    field_int(s, "write_max_us", t.write_max_ns / 1000);
++    s += '}';
++    return s;
++}
++
++// ---- HFROUNDS: one record per verification round ----
++
++inline constexpr int k_nodes = 8;    // anchor plus seven draft nodes
++inline constexpr int k_list = 16;    // drafter candidates per depth
++
++// Device-side record of the latest draft tree, plus the accept result that belongs to it. It exists
++// only with HF_ROUNDS and replaces the emitted-token buffer in the accept copy, so the number of
++// copies and syncs per round stays the same. Nodes are in selection order, before the width rule
++// drops nodes 4 to 7.
++struct Side {
++    int32_t emitted[k_nodes];
++    float target_prob[k_nodes];
++    int32_t token[k_nodes];
++    float mass[k_nodes];
++    int8_t parent[k_nodes];
++    int8_t depth[k_nodes];
++    uint8_t source[k_nodes];    // 0 neural, 1 boosted by the suffix hint, 2 inserted by it
++    int32_t built;
++    int32_t suffix_len;
++    int32_t suffix_count;
++    int32_t cand[(k_nodes - 1) * k_list];
++};
++static_assert(std::is_trivially_copyable_v<Side>);
++
++// Allocated by the drafter before it captures its graphs. Null unless HF_ROUNDS is set.
++inline Side* g_side_dev = nullptr;
++inline Side* g_side_host = nullptr;
++
++// Match length and count of the latest wide suffix draft.
++inline int g_wide_len = 0;
++inline int g_wide_count = 0;
++inline void note_wide(int len, int count) noexcept {
++    if (!k_rounds) return;
++    g_wide_len = len;
++    g_wide_count = count;
++}
++
++// The verifier's uniform for one output position, times 2^24. Same arithmetic as random_bits() in
++// kernels/head/head_device.cuh with the salt the top-k accept kernels use.
++constexpr uint64_t splitmix(uint64_t x) noexcept {
++    x += 0x9E3779B97F4A7C15ULL;
++    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
++    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
++    return x ^ (x >> 31);
++}
++constexpr uint32_t draw24(uint64_t seed, uint64_t counter) noexcept {
++    const uint64_t k = splitmix(seed ^ (counter * 0xD1B54A32D192ED03ULL));
++    return static_cast<uint32_t>(splitmix(k ^ (uint64_t{0x544F504B} << 32)) >> 40);
++}
++
++enum class Kind : uint8_t { tree, wide, linear, single };
++enum Phase { k_pre, k_width, k_submit, k_accept, k_host, k_advance, k_phases };
++enum GpuPhase { g_gap, g_draft, g_wait, g_verify, g_accept, k_gpu_phases };
++
++struct Round {
++    uint64_t counter;
++    int64_t ns[k_phases];
++    float gpu_us[k_gpu_phases];
++    int32_t pos, next;
++    int32_t token[k_nodes];
++    float mass[k_nodes];
++    float target_prob[k_nodes];
++    int8_t parent[k_nodes], depth[k_nodes], rank[k_nodes];
++    uint8_t source[k_nodes], path[k_nodes];
++    int16_t rows, offered, accepted, emitted, suffix_len, suffix_count;
++    int8_t next_rank;
++    Kind kind;
++    bool terminal, has_tree;
++};
++static_assert(std::is_trivially_copyable_v<Round> && std::is_trivially_default_constructible_v<Round>);
++
++class RoundLog {
++  public:
++    static constexpr int k_capacity = 65536;
++    explicit RoundLog(int capacity = k_capacity)
++        : rows_(new Round[static_cast<std::size_t>(capacity)]), capacity_(capacity) {}
++
++    void open(uint32_t request, uint64_t seed, float temperature, int top_k, float top_p,
++              float min_p, int32_t first_token) noexcept {
++        request_ = request;
++        seed_ = seed;
++        temperature_ = temperature;
++        top_k_ = top_k;
++        top_p_ = top_p;
++        min_p_ = min_p;
++        first_token_ = first_token;
++        n_ = dropped_ = bad_ = 0;
++        in_round_ = false;
++        opened_ = true;
++        last_ = now_ns();
++    }
++
++    // Starts a round. Time since the last lap belongs to the advance phase of the round before.
++    void begin(int pos, uint64_t counter) noexcept {
++        close();
++        Round& r = slot();
++        r = Round{};
++        std::fill(std::begin(r.gpu_us), std::end(r.gpu_us), -1.0f);
++        r.pos = pos;
++        r.counter = counter;
++        r.next = r.next_rank = -1;
++        g_wide_len = g_wide_count = 0;
++        in_round_ = true;
++    }
++    void lap(Phase p) noexcept {
++        const int64_t t = now_ns();
++        if (in_round_) slot().ns[p] += t - last_;
++        last_ = t;
++    }
++    void shape(Kind kind, int rows, int offered) noexcept {
++        Round& r = slot();
++        r.kind = kind;
++        r.rows = static_cast<int16_t>(rows);
++        r.offered = static_cast<int16_t>(offered);
++        if (kind == Kind::wide) {
++            r.suffix_len = static_cast<int16_t>(std::min(g_wide_len, 32767));
++            r.suffix_count = static_cast<int16_t>(g_wide_count);
++        }
++    }
++    void accept(int accepted, int32_t next) noexcept {
++        Round& r = slot();
++        r.accepted = static_cast<int16_t>(accepted);
++        r.next = next;
++    }
++    // Copies the draft tree and works out ranks and the accepted path. Call after accept().
++    void tree(const Side& s, bool sampled) noexcept {
++        Round& r = slot();
++        r.suffix_len = static_cast<int16_t>(std::min(s.suffix_len, 32767));
++        r.suffix_count = static_cast<int16_t>(s.suffix_count);
++        r.has_tree = s.built == k_nodes;
++        for (int i = 0; i < k_nodes; ++i) {
++            r.token[i] = s.token[i];
++            r.mass[i] = s.mass[i];
++            r.parent[i] = s.parent[i];
++            r.depth[i] = s.depth[i];
++            r.source[i] = s.source[i];
++            r.target_prob[i] = sampled && i <= r.accepted ? s.target_prob[i] : -1.0f;
++            r.rank[i] = i > 0 ? rank_of(s, s.depth[i] - 1, s.token[i]) : int8_t{-1};
++        }
++        r.next_rank = rank_of(s, r.accepted, r.next);
++        // Follow the emitted tokens through the nodes that were verified.
++        int cur = 0;
++        int depth = 0;
++        for (; r.has_tree && depth < r.accepted; ++depth) {
++            int hit = -1;
++            for (int c = cur + 1; c < std::min<int>(r.rows, k_nodes); ++c) {
++                if (s.parent[c] == cur && s.token[c] == s.emitted[depth]) hit = c;
++            }
++            if (hit < 0) break;
++            r.path[depth] = static_cast<uint8_t>(hit);
++            cur = hit;
++        }
++        if (depth != r.accepted) {
++            ++bad_;
++            r.has_tree = false;
++        }
++    }
++    void outcome(int emitted, bool terminal) noexcept {
++        Round& r = slot();
++        r.emitted = static_cast<int16_t>(emitted);
++        r.terminal = terminal;
++    }
++    void close() noexcept {
++        lap(k_advance);
++        if (!in_round_) return;
++        in_round_ = false;
++        if (n_ + 1 < capacity_) ++n_;    // the last slot is scratch for rounds that do not fit
++        else ++dropped_;
++    }
++
++    int current() const noexcept { return n_; }
++    void gpu(int index, GpuPhase p, float us) noexcept {
++        if (index >= 0 && index < capacity_) rows_[static_cast<std::size_t>(index)].gpu_us[p] = us;
++    }
++    int size() const noexcept { return n_; }
++
++    std::string line(std::string_view id, bool events = k_events) const;
++
++    void flush(std::string_view id) {
++        if (!opened_) return;
++        opened_ = in_round_ = false;
++        std::string s = line(id);
++        write_line(s);
++    }
++
++  private:
++    Round& slot() noexcept { return rows_[static_cast<std::size_t>(n_)]; }
++    static int8_t rank_of(const Side& s, int list, int32_t token) noexcept {
++        if (list < 0 || list >= k_nodes - 1) return -1;
++        for (int k = 0; k < k_list; ++k) {
++            if (s.cand[list * k_list + k] == token) return static_cast<int8_t>(k);
++        }
++        return -1;
++    }
++
++    std::unique_ptr<Round[]> rows_;    // left uninitialised, so unused pages are never touched
++    int capacity_ = 0, n_ = 0, dropped_ = 0, bad_ = 0;
++    bool in_round_ = false, opened_ = false;
++    int64_t last_ = 0;
++    uint32_t request_ = 0;
++    uint64_t seed_ = 0;
++    float temperature_ = 0.0f, top_p_ = 1.0f, min_p_ = 0.0f;
++    int top_k_ = 0;
++    int32_t first_token_ = 0;
++};
++
++inline std::string RoundLog::line(std::string_view id, bool events) const {
++    std::string s = "HFROUNDS {";
++    s.reserve(1024 + static_cast<std::size_t>(n_) * 420);
++    field_int(s, "v", 1);
++    field_int(s, "req", request_);
++    field_str(s, "id", id);
++    put_key(s, "seed");
++    put_uint(s, seed_);
++    field_float(s, "temperature", temperature_);
++    field_int(s, "top_k", top_k_);
++    field_float(s, "top_p", top_p_);
++    field_float(s, "min_p", min_p_);
++    field_int(s, "first", first_token_);
++    field_int(s, "n", n_);
++    field_int(s, "dropped", dropped_);
++    field_int(s, "bad", bad_);
++
++    const auto each = [&](std::string_view key, auto&& put) {
++        put_key(s, key);
++        s += '[';
++        for (int i = 0; i < n_; ++i) {
++            const std::size_t before = s.size();
++            put(rows_[static_cast<std::size_t>(i)]);
++            if (s.size() != before) s += ',';
++        }
++        if (s.back() == ',') s.pop_back();
++        s += ']';
++    };
++    const auto ints = [&](std::string_view key, auto&& get) {
++        each(key, [&](const Round& r) { put_int(s, get(r)); });
++    };
++    ints("kind", [](const Round& r) { return static_cast<int>(r.kind); });
++    ints("pos", [](const Round& r) { return r.pos; });
++    ints("ctr", [](const Round& r) { return static_cast<int64_t>(r.counter); });
++    ints("rows", [](const Round& r) { return r.rows; });
++    ints("offered", [](const Round& r) { return r.offered; });
++    ints("acc", [](const Round& r) { return r.accepted; });
++    ints("emit", [](const Round& r) { return r.emitted; });
++    ints("term", [](const Round& r) { return r.terminal ? 1 : 0; });
++    ints("next", [](const Round& r) { return r.next; });
++    ints("next_rank", [](const Round& r) { return r.next_rank; });
++    ints("slen", [](const Round& r) { return r.suffix_len; });
++    ints("scnt", [](const Round& r) { return r.suffix_count; });
++
++    static constexpr std::string_view k_phase_names[] = {"us_pre",    "us_width", "us_submit",
++                                                         "us_accept", "us_host",  "us_advance"};
++    for (int p = 0; p < k_phases; ++p) {
++        ints(k_phase_names[p], [p](const Round& r) { return (r.ns[p] + 500) / 1000; });
++    }
++    if (events) {
++        static constexpr std::string_view k_gpu_names[] = {"gpu_gap", "gpu_draft", "gpu_wait",
++                                                           "gpu_verify", "gpu_accept"};
++        for (int p = 0; p < k_gpu_phases; ++p) {
++            each(k_gpu_names[p], [&](const Round& r) { put_float(s, r.gpu_us[p]); });
++        }
++    }
++
++    // Draw for depth d of round i: u[ctr[i] - ctr[0] + d] / 2^24.
++    put_key(s, "u");
++    s += '[';
++    if (temperature_ > 0.0f && n_ > 0) {
++        uint64_t hi = rows_[0].counter;
++        for (int i = 0; i < n_; ++i) hi = std::max(hi, rows_[static_cast<std::size_t>(i)].counter);
++        for (uint64_t c = rows_[0].counter; c < hi + k_nodes; ++c) {
++            if (s.back() != '[') s += ',';
++            put_uint(s, draw24(seed_, c));
++        }
++    }
++    s += ']';
++
++    // Tree arrays hold seven draft nodes for each round with has_tree, in round order.
++    ints("has_tree", [](const Round& r) { return r.has_tree ? 1 : 0; });
++    const auto nodes = [&](std::string_view key, auto&& put) {
++        each(key, [&](const Round& r) {
++            if (!r.has_tree) return;
++            for (int i = 1; i < k_nodes; ++i) {
++                if (i > 1) s += ',';
++                put(r, i);
++            }
++        });
++    };
++    nodes("node_tok", [&](const Round& r, int i) { put_int(s, r.token[i]); });
++    nodes("node_par", [&](const Round& r, int i) { put_int(s, r.parent[i]); });
++    nodes("node_dep", [&](const Round& r, int i) { put_int(s, r.depth[i]); });
++    nodes("node_mass", [&](const Round& r, int i) { put_float(s, r.mass[i]); });
++    nodes("node_rank", [&](const Round& r, int i) { put_int(s, r.rank[i]); });
++    nodes("node_src", [&](const Round& r, int i) { put_int(s, r.source[i]); });
++    // Accepted node numbers as digits, then the target probability of each accepted token and last
++    // of the token that ended the round. Probabilities are empty for greedy requests.
++    each("path", [&](const Round& r) {
++        if (!r.has_tree) return;
++        s += '"';
++        for (int i = 0; i < r.accepted; ++i) s += static_cast<char>('0' + r.path[i]);
++        s += '"';
++    });
++    each("prob", [&](const Round& r) {
++        if (!r.has_tree || r.target_prob[0] < 0.0f) return;
++        for (int i = 0; i <= r.accepted; ++i) {
++            if (i) s += ',';
++            put_float(s, r.target_prob[i]);
++        }
++    });
++    s += '}';
++    return s;
++}
++
++// Null unless HF_ROUNDS is set. Allocated on the first decode.
++inline RoundLog* g_round_log = nullptr;
++inline RoundLog* round_log() {
++    if (!k_rounds) return nullptr;
++    if (g_round_log == nullptr) g_round_log = new RoundLog;    // kept for the life of the process
++    return g_round_log;
++}
++inline void flush_rounds(std::string_view id) {
++    if (g_round_log != nullptr) g_round_log->flush(id);
++}
++
++}  // namespace seppia::hftrace
+--- a/src/engine/live.cpp
++++ b/src/engine/live.cpp
+@@ -1,6 +1,7 @@
+ #include "seppia/engine.h"
+ 
+ #include "core/cuda_check.h"
++#include "core/hftrace.h"
+ #include "core/log.h"
+ #include "core/math.h"
+ #include "core/os.h"
+@@ -311,6 +312,10 @@
+         const bool hit_ctx_cap = budget > ctx_budget;
+         if (hit_ctx_cap) budget = std::max(0, ctx_budget);
+ 
++        ++hftrace::g_request;
++        hftrace::ReqTrace* const trace = hftrace::tl_job;
++        if (trace != nullptr) trace->request = hftrace::g_request;
++
+         GenerateStats stats{};
+         stats.prompt_tokens = prompt_tokens;
+         const auto t_req = std::chrono::steady_clock::now();
+@@ -362,13 +367,38 @@
+                 return keep_going;
+             };
+ 
++            if (!use_spec) {
++                hftrace::FastPath why{};
++                hftrace::copy_sampling(why, sampling);
++                why.has_drafter = drafter_ != nullptr;
++                why.ctx_room = drafter_ == nullptr;
++                hftrace::report_fast_path(why);
++            }
++            // HF_TRACE wraps the callback. Without it the decoder gets the same callback as before.
++            std::function<bool(std::span<const int32_t>)> emit_fn = emit_cb;
++            if (trace != nullptr) {
++                emit_fn = [&emit_cb, trace](std::span<const int32_t> chunk) -> bool {
++                    const int64_t t0 = hftrace::now_ns();
++                    if (trace->first_token == 0) trace->first_token = t0;
++                    else if (trace->first_round == 0) trace->first_round = t0;
++                    trace->last_token = t0;
++                    const bool keep_going = emit_cb(chunk);
++                    const int64_t dt = hftrace::now_ns() - t0;
++                    trace->emit_ns += dt;
++                    trace->emit_max_ns = std::max(trace->emit_max_ns, dt);
++                    return keep_going;
++                };
++            }
++
+             const models::SpecStats dec =
+                 use_spec
+                     ? runtime_->run_spec_decode(pre.last_logits_dev, prompt_tokens, budget, sampling,
+-                                                stop_ids, *drafter_, emit_cb, cancel, prompt.ids)
++                                                stop_ids, *drafter_, emit_fn, cancel, prompt.ids)
+                     : runtime_->run_plain_decode(pre.last_logits_dev, prompt_tokens, budget, sampling,
+-                                                 stop_ids, emit_cb, cancel, prompt.ids);
++                                                 stop_ids, emit_fn, cancel, prompt.ids);
++            hftrace::mark(trace, &hftrace::ReqTrace::decode_end);
+             cuda::sync_download(runtime_->stream());
++            hftrace::mark(trace, &hftrace::ReqTrace::end_sync);
+ 
+             if (saw_first) {
+                 stats.decode_s = dec.generated_tokens > 1 ? seconds_since(decode_t0) : 0.0;
+--- a/src/engine/scheduler.cpp
++++ b/src/engine/scheduler.cpp
+@@ -179,12 +179,15 @@
+             std::lock_guard lock(mu_);
+             active_.reset();
+         }
++        hftrace::flush_rounds(job->id);
+     }
+ }
+ 
+ void Scheduler::run_job(Job& job) {
+     if (job.is_cancelled()) return;
+     job.mark_started();
++    const hftrace::JobScope trace_scope(job.trace.get());
++    hftrace::mark(job.trace.get(), &hftrace::ReqTrace::started);
+ 
+     {
+         char started[128];
+@@ -235,6 +238,16 @@
+             prompt, job.max_new_tokens, job.sampling, stop_list_, on_tokens, job.cancel_token(),
+             on_prefill);
+         job.record_stats(st);
++        if (hftrace::ReqTrace* t = job.trace.get()) {
++            t->reuse = name_of(st.reuse);
++            t->finish = name_of(st.finish);
++            t->reused = st.reused_tokens;
++            t->prefilled = st.prompt_tokens - st.reused_tokens;
++            t->generated = st.generated_tokens;
++            t->rounds = st.spec_rounds;
++            t->accepted = st.spec_accepted_tokens;
++            t->engine_done = hftrace::now_ns();
++        }
+         char fields[256];
+         std::snprintf(fields, sizeof(fields),
+                       "id=%s reuse=%.*s reused=%d prefilled=%d generated=%d prefill_s=%.3f decode_s=%.3f",
+--- a/src/engine/scheduler.h
++++ b/src/engine/scheduler.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include "core/hftrace.h"
+ #include "seppia/engine.h"
+ 
+ #include <atomic>
+@@ -42,6 +43,7 @@
+     const int max_new_tokens;
+     const Sampling sampling;
+     const Clock::time_point submitted_at;
++    std::unique_ptr<hftrace::ReqTrace> trace;    // set before submit, null unless HF_TRACE
+ 
+     void cancel() noexcept { cancel_.store(true, std::memory_order_release); }
+     bool is_cancelled() const noexcept { return cancel_.load(std::memory_order_acquire); }
+--- a/src/engine/session.cpp
++++ b/src/engine/session.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "core/cuda_check.h"
+ #include "core/check.h"
++#include "core/hftrace.h"
+ #include "core/perf.h"
+ #include "seppia/kv.h"
+ 
+@@ -255,11 +256,15 @@
+         }
+     }
+ 
++    hftrace::ReqTrace* const trace = hftrace::tl_job;
++    hftrace::mark(trace, &hftrace::ReqTrace::lookup);
++
+     if (parked_match.has_value()) {
+         const uint64_t restore_id = parked_match->id;
+         const int matched = static_cast<int>(parked_meta->entry.tokens.size());
+         park_checkpoint(false, restore_id);
+         wait_pending_park();
++        hftrace::mark(trace, &hftrace::ReqTrace::parked);
+ 
+         std::vector<DeviceSpan> parked_dst = runtime_.park_write_spans(matched);
+         if (drafter_ != nullptr) {
+@@ -312,11 +317,13 @@
+         reuse = ReuseMode::checkpoint;
+     } else {
+         park_checkpoint();
++        hftrace::mark(trace, &hftrace::ReqTrace::parked);
+         reset_all();
+         start = 0;
+         reuse = ReuseMode::none;
+     }
+ 
++    hftrace::mark(trace, &hftrace::ReqTrace::state_ready);
+     const int reused_tokens = start;
+     if (static_cast<std::size_t>(start) < n) {
+         const int min_split = std::max(min_park_tokens_, kv::k_seal_sink_tokens);
+@@ -357,6 +364,7 @@
+                         .record_taps = record_taps,
+                         .cancel = cancel,
+                     };
++                    if (trace != nullptr) trace->part(prefix.tokens.size());
+                     if (runtime_.prefill(prefix, drafter_).cancelled) {
+                         return PrefillOutcome{nullptr, reused_tokens, reuse, true};
+                     }
+@@ -375,6 +383,7 @@
+                 .record_taps = record_taps,
+                 .cancel = cancel,
+             };
++            if (trace != nullptr) trace->part(head_req.tokens.size());
+             const models::PrefillResult head_pre = runtime_.prefill(head_req, drafter_);
+             if (head_pre.cancelled) {
+                 return PrefillOutcome{nullptr, reused_tokens, reuse, true};
+@@ -390,6 +399,7 @@
+             .record_taps = record_taps,
+             .cancel = cancel,
+         };
++        if (trace != nullptr) trace->part(req.tokens.size());
+         const models::PrefillResult pre = runtime_.prefill(req, drafter_);
+         if (pre.cancelled) {
+             return PrefillOutcome{nullptr, reused_tokens, reuse, true};
+@@ -403,6 +413,7 @@
+         }
+     }
+ 
++    hftrace::mark(trace, &hftrace::ReqTrace::prefill_end);
+     return PrefillOutcome{last_logits_dev, reused_tokens, reuse, false};
+ }
+ 
+--- a/src/kernels/head/select.cu
++++ b/src/kernels/head/select.cu
+@@ -1,5 +1,6 @@
+ #include "core/cuda_check.h"
+ #include "core/check.h"
++#include "core/hftrace.h"
+ #include "kernels/head/head_device.cuh"
+ 
+ #include <algorithm>
+@@ -552,6 +553,21 @@
+     }
+ }
+ 
++// HF_ROUNDS side record: target probability of the token drawn at each depth.
++__device__ __forceinline__ void record_side_prob(hftrace::Side* side, int depth, const int32_t* ids,
++                                                 const float* probs, int top_k, int32_t token) {
++    float p = 0.0f;
++    for (int k = 0; k < top_k; ++k) {
++        if (ids[k] == token) {
++            p = probs[k];
++            break;
++        }
++    }
++    side->target_prob[depth] = p;
++}
++
++// SideT is empty in the default instantiation, which is then the kernel without the side record.
++template <class... SideT>
+ __global__ void __launch_bounds__(32)
+ verify_accept_tree_topk_kernel(const int32_t* __restrict__ topk_ids,
+                                const float* __restrict__ topk_vals, int top_k,
+@@ -559,7 +575,7 @@
+                                float top_p, float min_p, unsigned long long seed,
+                                unsigned long long counter, AcceptResult* __restrict__ accept_out,
+                                TreeCommit* __restrict__ commit_out,
+-                               int32_t* __restrict__ emitted_out) {
++                               int32_t* __restrict__ emitted_out, SideT*... side) {
+     __shared__ float probs[k_max_pruned_topk];
+     if (threadIdx.x != 0) return;
+     const int n_nodes = tree_spec->num_nodes;
+@@ -577,6 +593,7 @@
+             (1.0f / 16777216.0f);
+         const int32_t pred = sample_cdf_topk(ids, probs, top_k, u);
+         emitted_out[accepted] = pred;
++        (record_side_prob(side, accepted, ids, probs, top_k, pred), ...);
+         int next_c = -1;
+         uint32_t cm = static_cast<uint32_t>(tree_spec->child_mask[cur]);
+         while (cm != 0u) {
+@@ -830,7 +847,14 @@
+                  "head::verify_accept_tree_topk: null pointer");
+     SEPPIA_CHECK(top_k >= 1 && top_k <= k_max_pruned_topk,
+                  "head::verify_accept_tree_topk: invalid top_k");
+-    verify_accept_tree_topk_kernel<<<1, 32, 0, stream>>>(
++    if (hftrace::g_side_dev != nullptr) {
++        verify_accept_tree_topk_kernel<hftrace::Side><<<1, 32, 0, stream>>>(
++            topk_ids, topk_vals, top_k, tree_spec, params.temperature, params.top_p, params.min_p,
++            rng_seed, rng_counter, accept_out, commit_out, emitted_out, hftrace::g_side_dev);
++        CUDA_CHECK(cudaGetLastError());
++        return;
++    }
++    verify_accept_tree_topk_kernel<><<<1, 32, 0, stream>>>(
+         topk_ids, topk_vals, top_k, tree_spec, params.temperature, params.top_p, params.min_p,
+         rng_seed, rng_counter, accept_out, commit_out, emitted_out);
+     CUDA_CHECK(cudaGetLastError());
+--- a/src/models/common/dflash2.cpp
++++ b/src/models/common/dflash2.cpp
+@@ -11,6 +11,7 @@
+ #include "core/uploader.h"
+ #include "core/check.h"
+ #include "core/convert.h"
++#include "core/hftrace.h"
+ #include "core/log.h"
+ #include "core/math.h"
+ #include "core/os.h"
+@@ -731,6 +732,7 @@
+             (m.from_corpus ? (m.match_len >= 12)
+                            : (m.match_len >= 12 || (tree_wide_win_ >= 16 && m.match_len >= 6)));
+         if (!trigger) return 0;
++        hftrace::note_wide(m.match_len, m.count);
+         int eff_win = tree_wide_win_;
+         if (!m.from_corpus && m.match_len >= 12 && m.count >= 16) {
+             eff_win = std::max(eff_win, std::min(32, cap + 1));
+@@ -1690,6 +1692,12 @@
+ 
+ void DFlash2::ensure_graph(Stream stream) {
+     if (graph_ready_) return;
++    if (hftrace::k_rounds && hftrace::g_side_dev == nullptr && supports_tree_mode()) {
++        // HF_ROUNDS: the traced selector kernel writes here. Must exist before the graphs are captured.
++        CUDA_CHECK(cudaMalloc(&hftrace::g_side_dev, sizeof(hftrace::Side)));
++        CUDA_CHECK(cudaMallocHost(&hftrace::g_side_host, sizeof(hftrace::Side)));
++        CUDA_CHECK(cudaMemset(hftrace::g_side_dev, 0, sizeof(hftrace::Side)));
++    }
+     const std::size_t stage_bytes = static_cast<std::size_t>(cfg_.block_size) *
+                                     static_cast<std::size_t>(cfg_.num_taps()) *
+                                     static_cast<std::size_t>(cfg_.hidden_size) *
+--- a/src/models/common/dflash2_kernels.cu
++++ b/src/models/common/dflash2_kernels.cu
+@@ -3,6 +3,7 @@
+ 
+ #include "core/cuda_check.h"
+ #include "core/check.h"
++#include "core/hftrace.h"
+ #include "kernels/common/convert.cuh"
+ #include "kernels/common/l2.cuh"
+ #include "kernels/common/mma.cuh"
+@@ -3205,13 +3206,37 @@
+     return warp_sum(acc);
+ }
+ 
+-template <CodebookFmt Fmt>
++// HF_ROUNDS side record of the draft tree. Called only from the traced kernel instantiation.
++__device__ __forceinline__ void record_side_list(hftrace::Side* side, const int32_t* cand_ids,
++                                                 int tid, int top_k) {
++    for (int i = tid; i < 7 * hftrace::k_list; i += 512) {
++        const int k = i % hftrace::k_list;
++        side->cand[i] = k < top_k ? cand_ids[(i / hftrace::k_list) * top_k + k] : -1;
++    }
++}
++__device__ __forceinline__ void record_side_node(hftrace::Side* side, int v, int32_t token,
++                                                 float mass, int parent, int depth, uint8_t source) {
++    side->token[v] = token;
++    side->mass[v] = mass;
++    side->parent[v] = static_cast<int8_t>(parent);
++    side->depth[v] = static_cast<int8_t>(depth);
++    side->source[v] = source;
++}
++__device__ __forceinline__ void record_side_head(hftrace::Side* side, int built, int suffix_len,
++                                                 int suffix_count) {
++    side->built = built;
++    side->suffix_len = suffix_len;
++    side->suffix_count = suffix_count;
++}
++
++// HF_ROUNDS only. SideT is empty in the default instantiation, which is then the kernel without it.
++template <CodebookFmt Fmt, class... SideT>
+ __global__ void __launch_bounds__(512, 1)
+ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restrict__ unary_logits,
+                      const __nv_bfloat16* __restrict__ h_sel, const void* __restrict__ pred_data,
+                      const void* __restrict__ pred_scales, const void* __restrict__ succ_data,
+                      const void* __restrict__ succ_scales, DeviceParams* __restrict__ params,
+-                     int top_k, int rank, float post_softcap) {
++                     int top_k, int rank, float post_softcap, SideT*... side) {
+     constexpr int k_nodes = seppia::kernels::k_max_tree_nodes;
+     constexpr int k_slots = k_nodes - 1;
+     const int tid = static_cast<int>(threadIdx.x);
+@@ -3509,6 +3534,18 @@
+         __syncthreads();
+     }
+ 
++    if constexpr (sizeof...(side) > 0) {
++        (record_side_list(side, cand_ids, tid, top_k), ...);
++        if (tid == 0) {
++            for (int v = 0; v < width19; ++v) {
++                const int par = sm_raw_par[v];
++                const uint8_t src = v == 0 || sm_raw_on_suf[v] == 0 ? 0 : sm_suf_inj[par] ? 2 : 1;
++                (record_side_node(side, v, sm_raw_tok[v], sm_raw_prob[v], par, sm_raw_dep[v], src),
++                 ...);
++            }
++            (record_side_head(side, width19, suf_ml, suf_cnt), ...);
++        }
++    }
+     if(!tid && sizing24){
+         float small=1.f,extra=0.f;
+         for(int r=1;r<=3;r++)small+=sm_raw_prob[r];
+@@ -4207,6 +4244,12 @@
+         const void* ps = (k_fmt == CodebookFmt::bf16) ? nullptr : pred_codebook.scales;
+         const void* ss = (k_fmt == CodebookFmt::bf16) ? nullptr : succ_codebook.scales;
+ 
++        if (hftrace::g_side_dev != nullptr) {
++            selector_tree_kernel<k_fmt, hftrace::Side><<<1, 512, 0, stream>>>(
++                cand_ids, unary_logits, h_sel, pred_codebook.data, ps, succ_codebook.data, ss,
++                params_dev, top_k, rank, post_softcap, hftrace::g_side_dev);
++            return;
++        }
+         selector_tree_kernel<k_fmt><<<1, 512, 0, stream>>>(
+             cand_ids, unary_logits, h_sel, pred_codebook.data, ps, succ_codebook.data, ss,
+             params_dev, top_k, rank, post_softcap);
+--- a/src/models/qwen4/spec.cpp
++++ b/src/models/qwen4/spec.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "core/cuda_check.h"
+ #include "core/check.h"
++#include "core/hftrace.h"
+ #include "models/common/spec_helpers.h"
+ #include "models/qwen4/kernels.h"
+ 
+@@ -50,6 +51,74 @@
+     return pick();
+ }
+ 
++// HF_ROUND_EVENTS: CUDA events around the GPU phases of a round. Three sets rotate. A set is read one
++// round late, while the host would wait for the GPU anyway, so all its events have completed.
++class RoundMarks {
++  public:
++    enum Point { draft_begin, draft_end, verify_begin, verify_end, accept_end, k_points };
++
++    static RoundMarks* get() {
++        if (!hftrace::k_events) return nullptr;
++        static RoundMarks marks;
++        return &marks;
++    }
++    void open() noexcept {
++        for (Set& s : sets_) s = Set{s.ev, 0u, -1};
++    }
++    void mark(Point p, Stream stream) {
++        // A new draft starts a new set. So does a round that reuses the last draft.
++        if (p == draft_begin || (p == verify_begin && has(sets_[cur_], verify_begin))) {
++            cur_ = (cur_ + 1) % k_sets;
++            sets_[cur_].mask = 0u;
++            sets_[cur_].round = -1;
++        }
++        CUDA_CHECK(cudaEventRecord(sets_[cur_].ev[p], stream));
++        sets_[cur_].mask |= 1u << p;
++    }
++    void bind(int round) noexcept { sets_[cur_].round = round; }
++    void read_previous(hftrace::RoundLog& log) noexcept { read(log, (cur_ + k_sets - 1) % k_sets); }
++    void read_rest(hftrace::RoundLog& log) noexcept {
++        read_previous(log);
++        read(log, cur_);
++    }
++
++  private:
++    static constexpr int k_sets = 3;
++    struct Set {
++        std::array<cudaEvent_t, k_points> ev{};
++        uint32_t mask = 0u;
++        int round = -1;
++    };
++    RoundMarks() {
++        for (Set& s : sets_) {
++            for (cudaEvent_t& e : s.ev) CUDA_CHECK(cudaEventCreate(&e));
++        }
++    }
++    static bool has(const Set& s, Point p) noexcept { return (s.mask & (1u << p)) != 0u; }
++    static float us(const Set& a, Point pa, const Set& b, Point pb) noexcept {
++        if (!has(a, pa) || !has(b, pb)) return -1.0f;
++        if (cudaEventQuery(a.ev[pa]) != cudaSuccess || cudaEventQuery(b.ev[pb]) != cudaSuccess) {
++            return -1.0f;
++        }
++        float ms = 0.0f;
++        return cudaEventElapsedTime(&ms, a.ev[pa], b.ev[pb]) == cudaSuccess ? ms * 1000.0f : -1.0f;
++    }
++    void read(hftrace::RoundLog& log, int index) noexcept {
++        Set& s = sets_[index];
++        if (s.round < 0) return;
++        const Set& before = sets_[(index + k_sets - 1) % k_sets];
++        const Point end = has(s, verify_end) ? verify_end : accept_end;
++        log.gpu(s.round, hftrace::g_gap, us(before, accept_end, s, draft_begin));
++        log.gpu(s.round, hftrace::g_draft, us(s, draft_begin, s, draft_end));
++        log.gpu(s.round, hftrace::g_wait, us(s, draft_end, s, verify_begin));
++        log.gpu(s.round, hftrace::g_verify, us(s, verify_begin, s, end));
++        log.gpu(s.round, hftrace::g_accept, us(s, verify_end, s, accept_end));
++        s.round = -1;
++    }
++    std::array<Set, k_sets> sets_{};
++    int cur_ = 0;
++};
++
+ }
+ 
+ void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
+@@ -444,6 +513,11 @@
+     const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
+     std::span<const int32_t> prompt_ids) {
+     if (!sampling.forced.empty() || !state_->spec_deferred_ready) {
++        hftrace::FastPath why{};
++        hftrace::copy_sampling(why, sampling);
++        why.forced = !sampling.forced.empty();
++        why.spec_buffers = state_->spec_deferred_ready;
++        hftrace::report_fast_path(why);
+         return run_plain_decode(first_logits_dev, start_pos, max_new_tokens, sampling, stop_ids,
+                                 on_tokens, cancel, prompt_ids);
+     }
+@@ -538,17 +612,57 @@
+         draft::Drafter& d;
+         ~TreeModeGuard() noexcept { d.set_tree_mode(false, 0.0f, 0.95f, 4); }
+     } tree_guard{drafter};
++    // One HFPATH line per request, and only when a fast path is unavailable.
++    const auto report_path = [&](bool mid_request) {
++        hftrace::FastPath why{};
++        hftrace::copy_sampling(why, sampling);
++        why.tree = supports_tree_verify;
++        why.wide = can_wide_verify;
++        why.drafter_tree = drafter.supports_tree_mode();
++        why.embed_on_host = weights_->embed_on_host;
++        why.ple_mapped = !state_->has_ple || weights_->ple_uva_dev_ptr != nullptr;
++        why.kv_sealed = kv::is_sealed(state_->kv_fmt);
++        why.kv_tree_format =
++            state_->kv_fmt == kv::Format::fp8 || state_->kv_fmt == kv::Format::bf16;
++        why.max_top_k = kernels::head::pruned::k_max_top_k;
++        why.head_kernel =
++            state_->pruned_unembed.ready ||
++            kernels::dense::supports_s8tc_q6k_topk(
++                weights_->lm_head, k_max_decode_m,
++                sampler.params.temperature > 0.0f ? sampler.params.top_k : 1);
++        why.wide_chunk = wide_chunk_cap > k_max_decode_m;
++        why.constraint_active = mid_request || (constraint != nullptr && constraint->is_active());
++        why.mid_request = mid_request;
++        hftrace::report_fast_path(why);
++    };
++    const bool path_reported = !supports_tree_verify || !can_wide_verify ||
++                               (constraint != nullptr && constraint->is_active());
++    if (path_reported) report_path(false);
++    bool constraint_seen = false;
++
+     bool tree_mode_enabled = false;
+     auto sync_tree_mode = [&](bool want) noexcept {
+         if (want == tree_mode_enabled) return;
++        if (!want) constraint_seen = true;    // the only reason to leave tree mode within a request
+         drafter.set_tree_mode(want, want ? tree_temp : 0.0f, 0.95f, 4);
+         tree_mode_enabled = want;
+     };
+     sync_tree_mode(supports_tree_verify && !(constraint != nullptr && constraint->is_active()));
+ 
++    hftrace::RoundLog* const rl = hftrace::round_log();
++    RoundMarks* const marks = rl != nullptr ? RoundMarks::get() : nullptr;
++    if (rl != nullptr) {
++        rl->open(hftrace::g_request, rng.seed, sampler.params.temperature, sampler.params.top_k,
++                 sampler.params.top_p, sampler.params.min_p, anchor);
++    }
++    if (marks != nullptr) {
++        marks->open();
++        marks->mark(RoundMarks::draft_begin, stream_.get());
++    }
+     drafter.set_sampling(sampler.params.top_k, sampler.params.top_p);
+     draft::Proposal prop = drafter.propose(anchor, pos, sampler.params.temperature,
+                                            next_draft_seed(), stream_.get());
++    if (marks != nullptr) marks->mark(RoundMarks::draft_end, stream_.get());
+     std::array<int32_t, draft::k_suffix_wide_max_tokens + 1> batch_tokens{};
+     std::array<int32_t, draft::k_suffix_wide_max_tokens + 1> committed{};
+     bool tree_commit_pending = false;
+@@ -569,6 +683,10 @@
+         }
+     } pending_commit_guard{state_.get(), stream_.get(), &tree_commit_pending};
+ 
++    // The loop is compiled twice. With HF_ROUNDS unset every k_log block below is discarded.
++    const auto decode_loop = [&](auto logged) {
++    constexpr bool k_log = decltype(logged)::value;
++    using hftrace::Kind;
+     while (stats.generated_tokens < max_new_tokens) {
+         if (cancel.is_requested()) {
+             stats.finish = FinishReason::cancelled;
+@@ -582,6 +700,7 @@
+         const int rem_ctx = state_->max_ctx - pos;
+         const int rem_gen = max_new_tokens - stats.generated_tokens;
+         const int round_pos = pos;
++        if constexpr (k_log) rl->begin(round_pos, rng.counter);
+         const bool constrain_round = (constraint != nullptr && constraint->is_active());
+         const bool use_fast_greedy = !constrain_round && supports_fast_greedy;
+         const bool use_fast_topk = !constrain_round && supports_fast_topk;
+@@ -621,6 +740,15 @@
+ 
+         if (is_wide) {
+             k_draft = wide_k;
++            if constexpr (k_log) {
++                rl->shape(Kind::wide, k_draft + 1, k_draft);
++                rl->lap(hftrace::k_pre);
++                if (marks != nullptr) {
++                    marks->mark(RoundMarks::verify_begin, stream_.get());
++                    marks->bind(rl->current());
++                    marks->read_previous(*rl);
++                }
++            }
+             batch_tokens[0] = anchor;
+             WideVerifyOut wv = verify_wide_round(
+                 std::span<const int32_t>(batch_tokens.data(), static_cast<std::size_t>(k_draft + 1)),
+@@ -630,6 +758,10 @@
+             next_tok = wv.next_tok;
+             round_taps_ptr = wv.taps_ptr;
+             wide_stash = std::move(wv.stash);
++            if constexpr (k_log) {
++                if (marks != nullptr) marks->mark(RoundMarks::accept_end, stream_.get());
++                rl->lap(hftrace::k_accept);
++            }
+         } else if (is_tree) {
+             const auto* tree_spec_dev =
+                 static_cast<const kernels::TreeSpec*>(prop.tree_spec_dev);
+@@ -639,42 +771,75 @@
+             CUDA_CHECK(cudaMemcpyAsync(state_->dev_pos, state_->host_pos_pinned,
+                                        2 * sizeof(int64_t), cudaMemcpyHostToDevice, stream_.get()));
+ 
++            if constexpr (k_log) rl->lap(hftrace::k_pre);
+             width19=start24(tree_spec_dev,width19,stream_.get());
++            int32_t* emitted_dev = state_->dev_emitted;
++            int32_t* emitted_host = state_->host_emitted_pinned;
++            std::size_t emitted_bytes = static_cast<std::size_t>(k_max_decode_m) * sizeof(int32_t);
++            if constexpr (k_log) {
++                rl->lap(hftrace::k_width);
++                rl->shape(Kind::tree, width19, width19 - 1);
++                if (marks != nullptr) {
++                    marks->mark(RoundMarks::verify_begin, stream_.get());
++                    marks->bind(rl->current());
++                }
++                // The side record starts with the emitted tokens, so one copy brings both back.
++                static_assert(k_max_decode_m == hftrace::k_nodes);
++                if (hftrace::g_side_dev != nullptr) {
++                    emitted_dev = hftrace::g_side_dev->emitted;
++                    emitted_host = hftrace::g_side_host->emitted;
++                    emitted_bytes = sizeof(hftrace::Side);
++                }
++            }
+             if (use_fast_greedy) {
+                 (void)run_decode_impl(width19, true, true, HeadMode::pruned_argmax, 0,
+                                       tree_spec_dev);
++                if constexpr (k_log) {
++                    if (marks != nullptr) marks->mark(RoundMarks::verify_end, stream_.get());
++                }
+                 kernels::head::verify_accept_tree_greedy(
+                     state_->dev_argmax, tree_spec_dev, state_->dev_accept, state_->dev_tree_commit,
+-                    state_->dev_emitted, stream_.get());
++                    emitted_dev, stream_.get());
+             } else {
+                 (void)run_decode_impl(width19, true, true, HeadMode::pruned_topk,
+                                       sampler.params.top_k, tree_spec_dev);
++                if constexpr (k_log) {
++                    if (marks != nullptr) marks->mark(RoundMarks::verify_end, stream_.get());
++                }
+                 kernels::head::verify_accept_tree_topk(
+                     state_->dev_topk_ids, state_->dev_topk_vals, sampler.params.top_k,
+                     tree_spec_dev, sampler.params, rng.seed, rng.counter, state_->dev_accept,
+-                    state_->dev_tree_commit, state_->dev_emitted, stream_.get());
++                    state_->dev_tree_commit, emitted_dev, stream_.get());
+             }
+ 
++            if constexpr (k_log) {
++                if (marks != nullptr) marks->mark(RoundMarks::accept_end, stream_.get());
++            }
+             mark24(stream_.get());
+             CUDA_CHECK(cudaMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
+                                        sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
+                                        stream_.get()));
+-            CUDA_CHECK(cudaMemcpyAsync(state_->host_emitted_pinned, state_->dev_emitted,
+-                                       static_cast<std::size_t>(k_max_decode_m) * sizeof(int32_t),
++            CUDA_CHECK(cudaMemcpyAsync(emitted_host, emitted_dev, emitted_bytes,
+                                        cudaMemcpyDeviceToHost, stream_.get()));
++            if constexpr (k_log) {
++                if (marks != nullptr) marks->read_previous(*rl);
++                rl->lap(hftrace::k_submit);
++            }
+             cuda::sync_download(stream_.get());
++            if constexpr (k_log) rl->lap(hftrace::k_accept);
+ 
+             accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_max_decode_m - 1);
+-            done24(accepted,state_->host_emitted_pinned);
++            done24(accepted,emitted_host);
+             next_tok = state_->host_accept_pinned->next;
+             if (!use_fast_greedy) {
+                 rng.counter += static_cast<uint64_t>(accepted + 1);
+             }
+             batch_tokens[0] = anchor;
+             for (int i = 0; i < accepted; ++i) {
+-                batch_tokens[static_cast<std::size_t>(i + 1)] = state_->host_emitted_pinned[i];
++                batch_tokens[static_cast<std::size_t>(i + 1)] = emitted_host[i];
+             }
+         } else {
++            if constexpr (k_log) rl->lap(hftrace::k_pre);
+             const int max_k =
+                 std::min({prop.max_tokens, k_max_decode_m - 1, rem_ctx - 1, rem_gen - 1});
+             const bool have_host_suffix =
+@@ -698,6 +863,15 @@
+                                                          static_cast<std::size_t>(k_draft)));
+             }
+ 
++            if constexpr (k_log) {
++                rl->lap(hftrace::k_width);
++                rl->shape(k_draft == 0 ? Kind::single : Kind::linear, k_draft + 1, k_draft);
++                if (marks != nullptr) {
++                    marks->mark(RoundMarks::verify_begin, stream_.get());
++                    marks->bind(rl->current());
++                    marks->read_previous(*rl);
++                }
++            }
+             if (k_draft == 0) {
+                 int32_t single_tok = 0;
+                 if (use_fast_greedy || use_fast_topk) {
+@@ -735,6 +909,11 @@
+                     single_tok = sample_token_host(*state_, model_.vocab_size, stream_.get(),
+                                                    sampler, rng, hws, logits, modifier, constraint);
+                 }
++                if constexpr (k_log) {
++                    if (marks != nullptr) marks->mark(RoundMarks::accept_end, stream_.get());
++                    rl->lap(hftrace::k_accept);
++                    rl->accept(0, single_tok);
++                }
+                 if (constraint != nullptr) constraint->accept(single_tok);
+                 modifier.commit(std::span<const int32_t>(&single_tok, 1), stream_.get());
+                 ++stats.generated_tokens;
+@@ -747,6 +926,10 @@
+                 const bool hit_stop = is_stop_token(single_tok, stop_ids);
+                 const bool hit_len = stats.generated_tokens >= max_new_tokens;
+                 const bool hit_ctx = pos >= state_->max_ctx;
++                if constexpr (k_log) {
++                    rl->outcome(1, hit_cancel || hit_stop || hit_len || hit_ctx);
++                    rl->lap(hftrace::k_host);
++                }
+                 if (hit_cancel || hit_stop || hit_len || hit_ctx || cancel.is_requested()) {
+                     drafter.finish_round({}, nullptr, taps_dev, round_pos + 1, stream_.get());
+                     stats.finish =
+@@ -757,9 +940,15 @@
+                 anchor = single_tok;
+                 sync_tree_mode(supports_tree_verify &&
+                                !(constraint != nullptr && constraint->is_active()));
++                if constexpr (k_log) {
++                    if (marks != nullptr) marks->mark(RoundMarks::draft_begin, stream_.get());
++                }
+                 prop = drafter.advance(verified, nullptr, taps_dev, round_pos + 1,
+                                        sampler.params.temperature, next_draft_seed(),
+                                        stream_.get());
++                if constexpr (k_log) {
++                    if (marks != nullptr) marks->mark(RoundMarks::draft_end, stream_.get());
++                }
+                 continue;
+             }
+ 
+@@ -806,11 +995,22 @@
+             CUDA_CHECK(cudaMemcpyAsync(state_->host_accept_pinned, state_->dev_accept,
+                                        sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost,
+                                        stream_.get()));
++            if constexpr (k_log) {
++                if (marks != nullptr) marks->mark(RoundMarks::accept_end, stream_.get());
++                rl->lap(hftrace::k_submit);
++            }
+             cuda::sync_download(stream_.get());
++            if constexpr (k_log) rl->lap(hftrace::k_accept);
+ 
+             accepted = std::clamp(state_->host_accept_pinned->accepted, 0, k_draft);
+             next_tok = state_->host_accept_pinned->next;
+         }
++        if constexpr (k_log) {
++            rl->accept(accepted, next_tok);
++            if (is_tree && hftrace::g_side_host != nullptr) {
++                rl->tree(*hftrace::g_side_host, !use_fast_greedy);
++            }
++        }
+ 
+         for (int i = 0; i < accepted; ++i) {
+             committed[static_cast<std::size_t>(i)] = batch_tokens[static_cast<std::size_t>(i + 1)];
+@@ -871,6 +1071,10 @@
+         const bool hit_len = stats.generated_tokens >= max_new_tokens;
+         const bool hit_ctx = (round_pos + emit_n) >= state_->max_ctx;
+         const bool terminal = hit_cancel || hit_stop || hit_len || hit_ctx;
++        if constexpr (k_log) {
++            rl->outcome(emit_n, terminal);
++            rl->lap(hftrace::k_host);
++        }
+         const int keep_acc = terminal ? std::max(0, emit_n - 1) : keep_round_acc;
+ 
+         if (is_wide) {
+@@ -919,11 +1123,26 @@
+         anchor = committed[static_cast<std::size_t>(round_len - 1)];
+         sync_tree_mode(supports_tree_verify &&
+                        !(constraint != nullptr && constraint->is_active()));
++        if constexpr (k_log) {
++            if (marks != nullptr) marks->mark(RoundMarks::draft_begin, stream_.get());
++        }
+         prop = drafter.advance(
+             std::span<const int32_t>(committed.data(), static_cast<std::size_t>(round_len)),
+             nullptr, round_taps_ptr, round_pos + 1, sampler.params.temperature, next_draft_seed(),
+             stream_.get());
++        if constexpr (k_log) {
++            if (marks != nullptr) marks->mark(RoundMarks::draft_end, stream_.get());
++        }
++    }
++    };
++    if (rl != nullptr) {
++        decode_loop(std::true_type{});
++        rl->close();
++        if (marks != nullptr) marks->read_rest(*rl);
++    } else {
++        decode_loop(std::false_type{});
+     }
++    if (constraint_seen && !path_reported) report_path(true);
+ 
+     std::fprintf(stderr,"W19 %d %d %d %d %d\n",int(stats.generated_tokens),int(stats.rounds),int(stats.accepted_tokens),small19,large19);
+     stats19();
+--- a/src/serve/chat.cpp
++++ b/src/serve/chat.cpp
+@@ -1,5 +1,6 @@
+ #include "serve/chat.h"
+ 
++#include "core/hftrace.h"
+ #include "core/log.h"
+ #include "core/os.h"
+ 
+@@ -67,6 +68,32 @@
+     Clock::time_point last_write_;
+ };
+ 
++// HF_TRACE only: times each write to the client.
++class TimedSink final : public SseSink {
++  public:
++    TimedSink(SseSink& inner, hftrace::ReqTrace& trace,
++              const std::optional<Clock::time_point>& first_token_at)
++        : inner_(inner), trace_(trace), first_token_at_(first_token_at) {}
++
++    void write(std::string_view payload) override {
++        const int64_t t0 = hftrace::now_ns();
++        inner_.write(payload);
++        const int64_t t1 = hftrace::now_ns();
++        if (trace_.first_write == 0) trace_.first_write = t1;
++        if (trace_.first_content == 0 && first_token_at_.has_value()) trace_.first_content = t1;
++        trace_.last_write = t1;
++        trace_.write_ns += t1 - t0;
++        trace_.write_max_ns = std::max(trace_.write_max_ns, t1 - t0);
++        trace_.write_bytes += static_cast<int64_t>(payload.size());
++        ++trace_.write_count;
++    }
++
++  private:
++    SseSink& inner_;
++    hftrace::ReqTrace& trace_;
++    const std::optional<Clock::time_point>& first_token_at_;
++};
++
+ void send_protocol_error(httplib::Response& res, ApiProtocol protocol, int status,
+                          std::string_view message,
+                          const std::optional<std::string>& param = std::nullopt) {
+@@ -199,6 +226,24 @@
+     log::emit("chat", fields);
+ }
+ 
++// HF_TRACE only. Waits for the engine thread to let go of the job, then prints one line.
++void print_trace(const Exchange& x, bool disconnected) {
++    hftrace::ReqTrace* const t = x.job->trace.get();
++    if (t == nullptr) return;
++    (void)x.job->wait_stats();
++    t->disconnected = disconnected;
++    t->stream = x.stream;
++    t->prompt_tokens = x.job->prompt_ids.size();
++    const auto ns = [](Clock::time_point p) {
++        return std::chrono::duration_cast<std::chrono::nanoseconds>(p.time_since_epoch()).count();
++    };
++    t->queued = ns(x.job->submitted_at);
++    if (x.first_token_at.has_value()) t->picked = ns(*x.first_token_at);
++    t->done = hftrace::now_ns();
++    std::string line = hftrace::request_line(*t, x.job->id);
++    hftrace::write_line(line);
++}
++
+ void log_disconnect(const Exchange& x) {
+     char fields[192];
+     std::snprintf(fields, sizeof(fields), "id=%s tokens=%d reason=client_disconnected",
+@@ -301,8 +346,15 @@
+ 
+ void ChatService::handle_protocol(const httplib::Request& req, httplib::Response& res,
+                                   ApiProtocol protocol) {
++    hftrace::ReqTrace* const trace = hftrace::http();
++    if (trace != nullptr) {
++        *trace = hftrace::ReqTrace{};
++        trace->recv = hftrace::now_ns();
++        trace->body_bytes = req.body.size();
++    }
+     Json body;
+     if (!parse_json_body(req, res, protocol, body)) return;
++    hftrace::mark(trace, &hftrace::ReqTrace::parsed);
+ 
+     ChatRequest parsed;
+     try {
+@@ -318,6 +370,7 @@
+                                 .thinking_share = thinking_share_};
+         parsed = parse_request(chat_body, fmt_, max_model_len_, sampling_defaults_, image_options_,
+                                opts);
++        hftrace::mark(trace, &hftrace::ReqTrace::validated);
+         std::shared_ptr<TokenConstraint> inner_constraint;
+         if (parsed.response_format.is_constrained()) {
+             inner_constraint =
+@@ -336,6 +389,7 @@
+         } else {
+             parsed.sampling.constraint = std::move(inner_constraint);
+         }
++        hftrace::mark(trace, &hftrace::ReqTrace::grammar);
+     } catch (const BadRequest& e) {
+         send_protocol_error(res, protocol, e.status, e.what(), e.param);
+         return;
+@@ -373,6 +427,9 @@
+     auto job = std::make_shared<Job>(std::move(request.prompt_ids), request.max_new_tokens,
+                                      request.sampling, std::move(request.images),
+                                      request.checkpoint_split);
++    if (const hftrace::ReqTrace* t = hftrace::http()) {
++        job->trace = std::make_unique<hftrace::ReqTrace>(*t);
++    }
+     if (!scheduler_.submit(job)) {
+         res.set_header("Retry-After", "1");
+         send_protocol_error(res, protocol, 503, "server busy: request queue is full");
+@@ -388,6 +445,7 @@
+         } catch (const ClientDisconnected&) {
+             scheduler_.withdraw(x->job);
+             log_disconnect(*x);
++            print_trace(*x, true);
+             res.set_header("Connection", "close");
+             send_protocol_error(res, x->protocol, 500, "client disconnected");
+             return;
+@@ -409,6 +467,7 @@
+             out_body["x_completion_token_ids"] = x->gen_ids;
+         }
+         send_json(res, 200, out_body);
++        print_trace(*x, false);
+         return;
+     }
+ 
+@@ -425,9 +484,12 @@
+                 Exchange& ex = *state->x;
+                 SseTransport transport(sink, state->cancelled);
+                 const int input_tokens = static_cast<int>(ex.job->prompt_ids.size());
++                std::optional<TimedSink> timed;
++                if (ex.job->trace) timed.emplace(transport, *ex.job->trace, ex.first_token_at);
++                SseSink& out = timed ? static_cast<SseSink&>(*timed) : transport;
+                 std::unique_ptr<SseWriter> writer;
+                 try {
+-                    writer = make_sse_writer(ex.protocol, transport, ex.job->id, ex.created,
++                    writer = make_sse_writer(ex.protocol, out, ex.job->id, ex.created,
+                                              model_id_, input_tokens, ex.include_usage);
+                     pump(
+                         ex, [&transport] { return transport.poll(); },
+@@ -438,6 +500,7 @@
+                 } catch (const ClientDisconnected&) {
+                     scheduler_.withdraw(ex.job);
+                     log_disconnect(ex);
++                    print_trace(ex, true);
+                     return false;
+                 }
+                 log_completion(ex);
+@@ -454,6 +517,7 @@
+                     return false;
+                 }
+                 sink.done();
++                print_trace(ex, false);
+                 return true;
+             } catch (const std::exception& e) {
+                 state->cancelled.store(true, std::memory_order_release);
+--- a/src/serve/openai.cpp
++++ b/src/serve/openai.cpp
+@@ -1,6 +1,7 @@
+ #include "serve/openai.h"
+ #include "serve/telemetry.h"
+ 
++#include "core/hftrace.h"
+ #include "core/log.h"
+ #include "seppia/draft.h"
+ #include "seppia/edit.h"
+@@ -527,7 +528,11 @@
+         render_messages = &trimmed_messages;
+     }
+ 
++    hftrace::ReqTrace* const trace = hftrace::http();
++    hftrace::mark(trace, &hftrace::ReqTrace::render_begin);
+     text::RenderedPrompt rendered = fmt.render(*render_messages, tools_ref, chat_opts);
++    hftrace::mark(trace, &hftrace::ReqTrace::render_end);
++    if (trace != nullptr) trace->prompt_bytes = rendered.text.size();
+     if (const Json* raw = find_non_null(body, "prompt_token_ids")) {
+         // Local extension: prefill exactly these token ids (already chat-templated), bypassing the
+         // template. Used to dump DFlash2 training features for recorded sequences.
+--- /dev/null
++++ b/tests/cpu/hftrace.cpp
+@@ -0,0 +1,212 @@
++#include "core/hftrace.h"
++#include "test_support.h"
++
++#include <nlohmann/json.hpp>
++
++#include <string>
++#include <vector>
++
++using namespace seppia;
++using Json = nlohmann::json;
++
++namespace {
++
++Json parse_line(const std::string& line, const std::string& tag) {
++    SEPPIA_TEST_CHECK(line.rfind(tag + " {", 0) == 0);
++    SEPPIA_TEST_CHECK(line.find('\n') == std::string::npos);
++    return Json::parse(line.substr(tag.size() + 1));
++}
++
++// The predicates of run_spec_decode, restated. A reason must exist exactly when a path is missing.
++void test_fast_path() {
++    for (unsigned bits = 0; bits < (1u << 11); ++bits) {
++        for (const float temperature : {0.0f, 0.8f}) {
++            for (const int top_k : {0, 1, 20, 64, 65}) {
++                const auto bit = [&](int i) { return ((bits >> i) & 1u) != 0u; };
++                hftrace::FastPath f{};
++                f.drafter_tree = !bit(0);
++                f.embed_on_host = bit(1);
++                f.ple_mapped = !bit(2);
++                f.kv_sealed = bit(3);
++                f.kv_tree_format = !bit(4) && !bit(3);
++                f.penalties = bit(5);
++                f.logit_bias = bit(6);
++                f.head_kernel = !bit(7);
++                f.wide_chunk = !bit(8);
++                f.spec_buffers = !bit(9);
++                f.constraint_active = bit(10);
++                f.temperature = temperature;
++                f.top_k = top_k;
++                const bool modified = f.penalties || f.logit_bias;
++                const bool greedy = f.head_kernel && !modified && temperature <= 0.0f;
++                const bool topk = f.head_kernel && !modified && temperature > 0.0f && top_k >= 1 &&
++                                  top_k <= f.max_top_k;
++                f.wide = !f.penalties && !f.kv_sealed && f.spec_buffers && f.wide_chunk;
++                f.tree = f.spec_buffers && f.drafter_tree && !f.embed_on_host && f.ple_mapped &&
++                         !f.kv_sealed && f.kv_tree_format && !modified && (greedy || topk);
++                const std::string why = hftrace::fast_path_reasons(f);
++                SEPPIA_TEST_CHECK(why.empty() == (f.tree && f.wide && !f.constraint_active));
++                SEPPIA_TEST_CHECK(why.find("unknown") == std::string::npos);
++            }
++        }
++    }
++    hftrace::FastPath f{};
++    f.wide = true;
++    f.temperature = 0.7f;
++    f.logit_bias = true;
++    f.bias_count = 2;
++    const Json j = parse_line(hftrace::fast_path_line(4, f), "HFPATH");
++    SEPPIA_TEST_CHECK(j["reasons"] == Json({"logit_bias", "top_k_unset"}));
++    SEPPIA_TEST_CHECK(j["req"] == 4 && j["tree"] == false && j["wide"] == true);
++    SEPPIA_TEST_CHECK(j["logit_bias"] == 2 && j["when"] == "start");
++}
++
++void test_draws() {
++    // Values computed from random_bits() in kernels/head/head_device.cuh.
++    static_assert(hftrace::draw24(17, 0) == 9980530u);
++    static_assert(hftrace::draw24(17, 1) == 12355904u);
++    static_assert(hftrace::draw24(123456789, 1000) == 11310753u);
++}
++
++hftrace::Side make_side() {
++    // 0 -> 1 -> 3 -> 5,  0 -> 2,  1 -> 4,  2 -> 6,  3 -> 7
++    hftrace::Side s{};
++    const int parent[] = {-1, 0, 0, 1, 1, 3, 2, 3};
++    const int depth[] = {0, 1, 1, 2, 2, 3, 2, 3};
++    for (int i = 0; i < hftrace::k_nodes; ++i) {
++        s.token[i] = 100 + i;
++        s.parent[i] = static_cast<int8_t>(parent[i]);
++        s.depth[i] = static_cast<int8_t>(depth[i]);
++        s.mass[i] = 1.0f / static_cast<float>(i + 1);
++        s.target_prob[i] = 0.5f;
++    }
++    s.source[2] = 1;
++    s.source[4] = 2;
++    s.built = hftrace::k_nodes;
++    s.suffix_len = 9;
++    s.suffix_count = 3;
++    for (int& c : s.cand) c = -7;
++    s.cand[3] = 101;
++    s.cand[5] = 102;
++    s.cand[16 + 0] = 103;
++    s.cand[16 + 2] = 106;
++    s.cand[32 + 1] = 105;
++    s.cand[32 + 15] = 999;
++    return s;
++}
++
++void test_rounds() {
++    using hftrace::Kind;
++    hftrace::RoundLog log(6);
++    log.open(7, 17, 0.8f, 20, 0.95f, 0.0f, 100);
++
++    hftrace::Side s = make_side();
++    s.emitted[0] = 101;
++    s.emitted[1] = 103;
++    s.emitted[2] = 999;    // listed at depth 3, not in the tree
++    log.begin(50, 1);
++    log.lap(hftrace::k_pre);
++    log.shape(Kind::tree, 4, 3);
++    log.accept(2, 999);
++    log.tree(s, true);
++    log.outcome(3, false);
++
++    log.begin(53, 4);
++    hftrace::note_wide(40, 30);    // ignored unless HF_ROUNDS is set
++    log.shape(Kind::wide, 16, 15);
++    log.accept(15, 5);
++    log.outcome(16, false);
++
++    // The host and the tree disagree: the token of node 5 was cut by the width rule.
++    s.emitted[2] = 105;
++    log.begin(69, 20);
++    log.shape(Kind::tree, 4, 3);
++    log.accept(3, 1);
++    log.tree(s, true);
++    log.outcome(4, false);
++
++    log.begin(73, 24);
++    log.shape(Kind::single, 1, 0);
++    log.accept(0, 8);
++    log.outcome(1, true);
++    log.gpu(3, hftrace::g_verify, 5000.25f);
++    log.close();
++    SEPPIA_TEST_CHECK(log.size() == 4);
++
++    const Json j = parse_line(log.line("abc", true), "HFROUNDS");
++    SEPPIA_TEST_CHECK(j["n"] == 4 && j["bad"] == 1 && j["dropped"] == 0 && j["req"] == 7);
++    SEPPIA_TEST_CHECK(j["seed"] == 17 && j["first"] == 100 && j["top_k"] == 20);
++    SEPPIA_TEST_CHECK(j["kind"] == Json({0, 1, 0, 3}) && j["rows"] == Json({4, 16, 4, 1}));
++    SEPPIA_TEST_CHECK(j["pos"] == Json({50, 53, 69, 73}) && j["ctr"] == Json({1, 4, 20, 24}));
++    SEPPIA_TEST_CHECK(j["acc"] == Json({2, 15, 3, 0}) && j["emit"] == Json({3, 16, 4, 1}));
++    SEPPIA_TEST_CHECK(j["term"] == Json({0, 0, 0, 1}) && j["next"] == Json({999, 5, 1, 8}));
++    SEPPIA_TEST_CHECK(j["next_rank"] == Json({15, -1, -1, -1}));
++    SEPPIA_TEST_CHECK(j["has_tree"] == Json({1, 0, 0, 0}) && j["path"] == Json({"13"}));
++    SEPPIA_TEST_CHECK(j["node_tok"] == Json({101, 102, 103, 104, 105, 106, 107}));
++    SEPPIA_TEST_CHECK(j["node_par"] == Json({0, 0, 1, 1, 3, 2, 3}));
++    SEPPIA_TEST_CHECK(j["node_dep"] == Json({1, 1, 2, 2, 3, 2, 3}));
++    SEPPIA_TEST_CHECK(j["node_rank"] == Json({3, 5, 0, -1, 1, 2, -1}));
++    SEPPIA_TEST_CHECK(j["node_src"] == Json({0, 1, 0, 2, 0, 0, 0}));
++    SEPPIA_TEST_CHECK(j["node_mass"].size() == 7 && j["prob"] == Json({0.5, 0.5, 0.5}));
++    SEPPIA_TEST_CHECK(j["slen"][0] == 9 && j["scnt"][0] == 3);
++    SEPPIA_TEST_CHECK(j["u"].size() == 24 - 1 + 8 && j["u"][0] == hftrace::draw24(17, 1));
++    for (const char* key : {"us_pre", "us_width", "us_submit", "us_accept", "us_host", "us_advance",
++                            "gpu_gap", "gpu_draft", "gpu_wait", "gpu_verify", "gpu_accept"}) {
++        SEPPIA_TEST_CHECK(j[key].size() == 4);
++    }
++    SEPPIA_TEST_CHECK(j["gpu_verify"][0] == -1 && j["gpu_verify"][3].get<double>() > 5000.0);
++
++    // Greedy: no draws, no probabilities. Rounds beyond the capacity are counted, not written.
++    log.open(8, 17, 0.0f, 0, 1.0f, 0.0f, 1);
++    s.emitted[0] = 102;
++    for (int i = 0; i < 9; ++i) {
++        log.begin(i, 1);
++        log.shape(Kind::tree, 8, 7);
++        log.accept(1, 3);
++        log.tree(s, false);
++        log.outcome(2, i == 8);
++    }
++    log.close();
++    const Json g = parse_line(log.line("x", false), "HFROUNDS");
++    SEPPIA_TEST_CHECK(g["n"] == 5 && g["dropped"] == 4 && g["u"].empty() && g["prob"].empty());
++    SEPPIA_TEST_CHECK(g["path"] == Json({"2", "2", "2", "2", "2"}) && !g.contains("gpu_gap"));
++
++    // A request without rounds is still valid JSON.
++    log.open(9, 1, 0.5f, 20, 1.0f, 0.0f, 1);
++    log.close();
++    SEPPIA_TEST_CHECK(parse_line(log.line("y", false), "HFROUNDS")["n"] == 0);
++}
++
++void test_request() {
++    hftrace::ReqTrace t{};
++    t.recv = 5'000'000'000;
++    t.parsed = t.recv + 42'000;
++    t.first_token = t.recv + 47'000'000;
++    t.reuse = "extend";
++    t.finish = "stop";
++    t.write_ns = 1'500'000;
++    for (const std::size_t n : {2048u, 100u, 6u, 9u}) t.part(n);
++    const Json j = parse_line(hftrace::request_line(t, "chatcmpl-1"), "HFTRACE");
++    SEPPIA_TEST_CHECK(j["t0_us"] == 5'000'000 && j["us"]["recv"] == 0 && j["us"]["parsed"] == 42);
++    SEPPIA_TEST_CHECK(j["us"]["first_token"] == 47000 && j["us"]["lookup"].is_null());
++    SEPPIA_TEST_CHECK(j["prefill_parts"] == Json({2048, 100, 6}) && j["write_us"] == 1500);
++    SEPPIA_TEST_CHECK(j["id"] == "chatcmpl-1" && j["reuse"] == "extend" && j["finish"] == "stop");
++}
++
++void test_off_by_default() {
++    if (hftrace::k_trace || hftrace::k_rounds) return;
++    SEPPIA_TEST_CHECK(hftrace::http() == nullptr && hftrace::round_log() == nullptr);
++    SEPPIA_TEST_CHECK(hftrace::g_side_dev == nullptr && hftrace::g_wide_len == 0);
++}
++
++}  // namespace
++
++int main() {
++    return test::run("hftrace", [] {
++        test_fast_path();
++        test_draws();
++        test_rounds();
++        test_request();
++        test_off_by_default();
++    });
++}
