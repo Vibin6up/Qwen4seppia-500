@@ -465,7 +465,7 @@ class Loads(unittest.TestCase):
 
         def load(pattern, *options):
             results = iter(pattern)
-            with mock.patch.object(a, "run_visible", lambda root: (slow if next(results) == "s" else quick, "FAILED")):
+            with mock.patch.object(a, "run_visible", lambda root, masks=(): (slow if next(results) == "s" else quick, "FAILED")):
                 tasks, _ = self.load([self.serve(lambda *_: dict(calls=[call("run_tests")]))], "--tasks", "1", "--max-steps", "6", *options)
             return tasks[0]
         task = load("ssssss")
@@ -515,7 +515,7 @@ class Loads(unittest.TestCase):
     def test_broken_sandbox_ends_the_run(self):
         real = a.grade_files
 
-        def broken(files, hidden):
+        def broken(files, hidden, masks=()):
             with mock.patch.object(a, "PYTHON", "/usr/bin/no-such-python"):
                 return real(files, hidden)
         with mock.patch.object(a, "grade_files", broken):
