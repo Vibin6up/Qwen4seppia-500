@@ -127,8 +127,8 @@ A prefill chunk of 128 tokens or fewer copied its token ids into one shared page
 
 - **Files and functions:** `qwen4/forward.cpp` (prefill pass, token upload for the PLE lookup and for the embedding).
 - **Switches:** none.
-- **Status:** found by code reading in the audit of upstream fixes (ledger UPF-05). Whether the overwrite happens at this machine's timing is under test (`gpu/hf24`); not in the fable series until that run is read.
-- **Test:** the 180 held-out chats, of which 38 are in the exposed window, on the same binary with and without `CUDA_LAUNCH_BLOCKING=1`, and on a build with this patch. No CPU test: the path needs CUDA.
+- **Status:** hardening. Found by code reading in the audit of upstream fixes (ledger UPF-05). On this machine the overwrite was **not observed**: the candidate with and without `CUDA_LAUNCH_BLOCKING=1`, and a build with this patch, gave identical replies on all 180 held-out chats on both cards, 38 of them in the exposed window (`gpu/hf24`). Something earlier in each chunk evidently waits for the stream at today's timing; nothing in the code promises that. In the fable series since this result.
+- **Test:** the 180 held-out chats on the same binary with and without `CUDA_LAUNCH_BLOCKING=1`, and on a build with this patch. No CPU test: the path needs CUDA.
 - **Limits:** the wide-verification pass uses the same buffers but rewrites them only after a round's download has synchronised.
 
 ### [21 · Pinned width readback](patches/21-k-widthpin.patch)
@@ -264,9 +264,8 @@ Experimental, in no profile; apply on top of the `lab` series. `HF_P_DOWN=tree|p
 | replay | 01 02 |
 | tune28 | 01 02 04 |
 | daily | 01 02 03 04 |
-| fable | 01 02 03 04 10 11 12 13 14 15 22 |
-| fable23 | the fable series, then 23 (the width-rule switch under test) |
-| fable16 | 01 02 03 04 10 11 12 13 14 15 16 22 (the fable series with the prompt-upload fix under test) |
+| fable | 01 02 03 04 10 11 12 13 14 15 16 22 |
+| fable23 | the fable series, then 23 (the width-rule switch: faster by 0.4% but it changes replies, so it is not in fable) |
 | lab | the fable series, then 21 24 25 26 27 28 29 |
 
 ### Running the fable profile (`tools/serve.py`)
