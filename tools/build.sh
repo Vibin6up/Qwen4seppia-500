@@ -40,15 +40,33 @@ done
 # PREPARE_ONLY=1 stops after the verified unpack and patch step. Used by tools/cputests.sh.
 if [[ -n ${PREPARE_ONLY:-} ]]; then echo "Prepared $out/source"; exit 0; fi
 export TMPDIR="$out/tmp"
-# REPRO=1 maps the source directory to "." so the binary does not depend on the checkout path.
-# The original recipe (unset) embeds absolute paths. Compare builds made with the same setting.
-extra=()
+# REPRO=1 maps the source directory to "." in host code. The original recipe (unset) embeds absolute paths.
+# That is not enough for one hash from every checkout: nvcc names kernels in anonymous namespaces with a
+# hash of the absolute source path, and it records the names of its temporary files, which carry its
+# process id, in the symbol table. So REPRO=1 binaries of equal source differ from build to build.
+# REPRO=2 also builds under bubblewrap, without network, with the output folder mounted at one fixed path,
+# and writes build/seppia.id: the sha256 of the binary without its symbol table. Equal source then gives an
+# equal id from any checkout. Compare ids, not the sha256 of the binary.
+extra=() inside=() src="$out/source" bld="$out/build"
+if [[ ${REPRO:-} == 2 ]]; then
+    command -v bwrap >/dev/null || { echo 'REPRO=2 needs bubblewrap (bwrap)' >&2; exit 1; }
+    fixed=/tmp/seppia-build
+    inside=(bwrap --dev-bind / / --tmpfs /tmp --bind "$out" "$fixed" --unshare-net --die-with-parent
+            --chdir "$fixed" --setenv TMPDIR "$fixed/tmp")
+    src="$fixed/source" bld="$fixed/build"
+fi
 if [[ -n ${REPRO:-} ]]; then
-    map="-ffile-prefix-map=$out/source=."
+    map="-ffile-prefix-map=$src=."
     extra=(-DCMAKE_C_FLAGS="$map" -DCMAKE_CXX_FLAGS="$map" -DCMAKE_CUDA_FLAGS="-Xcompiler=$map")
 fi
-cmake -S "$out/source" -B "$out/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+"${inside[@]}" cmake -S "$src" -B "$bld" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DFETCHCONTENT_FULLY_DISCONNECTED=ON -DSEPPIA_BUILD_TESTS=OFF "${extra[@]}" \
   -DCMAKE_CUDA_ARCHITECTURES="${SM:-86}" -DCMAKE_CUDA_COMPILER="${NVCC:-$(command -v nvcc)}"
-cmake --build "$out/build" --target seppia --parallel "${JOBS:-4}"
+"${inside[@]}" cmake --build "$bld" --target seppia --parallel "${JOBS:-4}"
 sha256sum "$out/build/seppia"
+if [[ ${REPRO:-} == 2 ]]; then
+    objcopy --strip-all "$out/build/seppia" "$out/tmp/seppia.stripped"
+    sha256sum "$out/tmp/seppia.stripped" | cut -d' ' -f1 > "$out/build/seppia.id"
+    rm "$out/tmp/seppia.stripped"
+    echo "id $(cat "$out/build/seppia.id")  build/seppia.id: sha256 without the symbol table"
+fi
