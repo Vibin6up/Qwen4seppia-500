@@ -4,6 +4,8 @@ We wanted the fastest *usable* single stream for conversation, code and tools. W
 
 ## PUBLIC55 · Rebuild from this repository
 
+**GPU power limit.** We ran all three builds on the same 24 GiB RTX 3090 with a **250 W power limit**. The `peak_w` column in the [results CSV](results/public55.csv) records the highest sampled power draw. When comparing runs, report the configured limit separately from those readings.
+
 **Context setting.** All three PUBLIC55 servers used `--ctx 262144` (256K tokens) with FP8 KV cache. Each of the 60 timed chat prompts contained 69–88 input tokens. The longest PUBLIC55 input was 16,193 tokens. The separate PREFIX43 study reached 28,205 input tokens. We did not benchmark a full 256K prompt.
 
 | Profile | Chat tok/s | Overall chat | Median / p95 first content, ms | Python tok/s | Python passed | Tools passed | Peak MiB |

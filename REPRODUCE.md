@@ -4,7 +4,7 @@ This recipe targets **one user, one stream and one NVIDIA GPU**. It builds Seppi
 
 ## 1. Check the host and the evidence
 
-Our reference machine ran native Ubuntu 26.04.1 on a Ryzen 9 9950X with 64 GB RAM and RTX 3090 24 GiB cards at 250 W each. One server used one card. We compiled for Ampere SM 86 with CUDA 13.5. No power, driver or service changes are part of the recipe.
+Our reference machine ran native Ubuntu 26.04.1 on a Ryzen 9 9950X with 64 GB RAM and 24 GiB RTX 3090 cards. Each card had a **250 W power limit**. PUBLIC55 used one card for all three builds. We compiled for Ampere SM 86 with CUDA 13.5. Record your existing power limit with your results. No power, driver or service changes are part of the recipe.
 
 Use Linux, a working CUDA toolkit and compatible C++20 host compiler, CMake 3.28+, Ninja, Bash, curl, GNU tar, patch, sha256sum and Python 3.11+ with NumPy. Allow roughly 35 GB for model inputs including derived rows, plus build and run space. Start with 50 GB free. On our host the PLE table alone used about 10.7 GiB of pinned system RAM. VRAM is a separate constraint.
 
@@ -13,7 +13,7 @@ git clone https://github.com/Vibin6up/Qwen4seppia-500.git
 cd Qwen4seppia-500
 python3 tools/verify_results.py
 python3 verify.py
-nvidia-smi --query-gpu=name,uuid,memory.free,compute_cap --format=csv
+nvidia-smi --query-gpu=name,uuid,memory.free,compute_cap,power.limit --format=csv
 nvcc --version
 cmake --version
 df -h .

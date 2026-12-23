@@ -1,12 +1,12 @@
 # Qwen4 × Seppia on one RTX 3090
 
-**+45.9% chat throughput · 3.65× Python throughput** versus Qwen4-35B-A3B without a drafter. Already running stock hybrid DFlash2? The public tuned build delivered **another 13.7% in conversation** on the same 24 GiB card.
+**+45.9% chat throughput · 3.65× Python throughput** versus Qwen4-35B-A3B without a drafter. All three builds ran on the same **24 GiB RTX 3090 with a 250 W power limit**. The tuned build delivered **13.7% more chat throughput** than stock hybrid DFlash2.
 
 **Context window · 262,144 tokens (256K)** with `--ctx 262144` and FP8 KV cache on all three builds. The chat speeds below use 69–88 input tokens per prompt. The separate [long-edit benchmark](BENCHMARKS.md#prefix43--faster-first-content-after-late-edits) reached 28,205 input tokens.
 
 [Run it locally](REPRODUCE.md) · [Inspect the CUDA changes](PATCHES.md) · [All measurements](BENCHMARKS.md) · [Instructions for your agent](AGENTS.md)
 
-| Public build on one RTX 3090 at 250 W | Chat tok/s | Python tok/s | First content in chat¹ | Peak VRAM |
+| Public build · 250 W limit | Chat tok/s | Python tok/s | First content in chat¹ | Peak VRAM |
 |---|---:|---:|---:|---:|
 | Qwen4 alone | 176.74 | 176.02 | **44.34 ms** | 19,491 MiB |
 | + stock DFlash2 and suffix | 226.85 | 623.42 | 47.40 ms | 20,021 MiB |
