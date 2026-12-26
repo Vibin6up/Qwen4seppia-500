@@ -1,5 +1,7 @@
 # Run the same experiment
 
+For the **310 W concurrent benchmark**, use [the separate Seppia v0.8.5 release and swarm recipe](SWARM.md).
+
 This recipe targets **one user, one stream and one NVIDIA GPU**. It builds Seppia from source. There is no Python framework in the inference loop. Python handles setup, local requests and measurement.
 
 ## 1. Check the host and the evidence

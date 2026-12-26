@@ -1,6 +1,43 @@
 # Qwen4 × Seppia on one RTX 3090
 
-We assembled this experiment on top of [Sfumato AI’s Seppia](https://github.com/sfumato-ai/seppia), using [Zeng Jiajun’s fork](https://github.com/zengjiajun0623/seppia). Our additions focus on RTX 3090 tuning, checkpoint retention, serving and measurement. [Upstream credits and our changes](#upstream-credits-and-our-changes)
+We assembled the single-stream experiment on top of [Sfumato AI’s Seppia](https://github.com/sfumato-ai/seppia), using [Zeng Jiajun’s fork](https://github.com/zengjiajun0623/seppia). Our additions focus on RTX 3090 tuning, checkpoint retention, serving and measurement. [Upstream credits and our changes](#upstream-credits-and-our-changes)
+
+## Long histories at 310 W
+
+**We did it! Eight 128K agents on a single RTX 3090!** 🚀❤️
+
+One 24 GiB RTX 3090 Founders Edition ran Qwen4-35B-A3B with a 20 GiB checkpoint cache in system RAM. Seppia PREFIX43 processed one sequence at a time. These are **measured near-full histories**. The server restored the relevant history as each client took its turn.
+
+| Agents | Context budget each | Initial tokens each | Cached lookup | Correction | New edit | Repeat edit |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 active, sequential controls | 256K | 261,644 | 68.66 | — | 78.58 | 184.80 |
+| 4 queued | 256K | 261,644 | 79.26 | 29.55 | — | 190.72 |
+| 8 queued | 128K | 130,558 | 126.47 | 52.17 | 132.56 | 281.65 |
+
+Rates are aggregate output tok/s including queue and input processing. A dash means the condition was unmeasured. The solo controls cycle through the four histories individually. Edits produce a Python tuple and mock JSON. **Eight histories totaled 1,044,464 initial tokens**, passed 40/40 checks and reused all 32 follow-up prefixes. Across the four warm groups each contributed 16.52 tok/s to 132.18 combined. The four-client trial measured three queued groups with 20.00 tok/s per client and 80.02 combined. Different task mixes limit comparisons.
+
+[Individual rates for four agents](FOUR-CLIENTS.md#throughput) · [Individual rates for eight agents](AGENT-LAYOUTS.md#eight-clients-with-128k-each) · [Launch the long-history profile](SWARM.md#long-history-profile)
+
+## Concurrent generation at 310 W
+
+**We did it! 🚀 Seppia broke 1,100 aggregate tok/s on a single RTX 3090**
+
+On December 26, 2026, one **24 GiB RTX 3090 Founders Edition with a 310 W limit** generated 6,785 output tokens in 6.07365 measured seconds at eight clients. This was **stock [Seppia v0.8.5](https://github.com/sfumato-ai/seppia/releases/tag/v0.8.5)** with Qwen4-35B-A3B UD-IQ4_XS, hybrid DFlash2 and multi-slot speculation. Our contribution was the configuration, matched workload and measurement. This run used no Tune28+ patches.
+
+| Active clients | Shared pool (tokens) | Mean request tok/s | Aggregate tok/s | Passing tok/s | First text p50 / p95 (ms) | Checks |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 131,072 | 517.21 | 518.15 | 474.19 | 47 / 167 | 43/48 |
+| 2 | 131,072 | 381.90 | 770.67 | 705.11 | 67 / 72 | 43/48 |
+| 4 | 131,072 | 260.48 | **1,050.27** | 962.05 | 112 / 116 | 43/48 |
+| 8 | 131,072 | 141.47 | **1,117.12** | 1,037.60 | 199 / 546 | 43/48 |
+
+**How much context can each agent use?** The speed test used short synthetic prompts in a shared 128K pool. Actual per-client limits and performance at those lengths remain unmeasured. The separate [eight-agent history test](AGENT-LAYOUTS.md) used **130,558 input tokens each**, a 20 GiB system RAM cache and one active sequence at a time. It passed 40/40 and delivered 132.18 tok/s across four warm groups. Eight simultaneous 128K decodes remain untested.
+
+Four active clients led on edits at **1,348.81 tok/s**. Eight led across the mixed workload, with two checks lost and two gained versus solo. Passing tok/s counts only tokens from passing answers and includes all measured time. The checks cover format and structure. They cannot establish equivalent quality.
+
+[Run this exact configuration](SWARM.md) · [Compare all five engines](SWARM.md#five-engines) · [Aggregate CSV](results/swarm.csv)
+
+## Single-stream builds at 250 W
 
 **+45.9% chat throughput · 3.65× Python throughput** versus Qwen4-35B-A3B without a drafter. All three builds ran on the same **24 GiB RTX 3090 with a 250 W power limit**. The tuned build delivered **13.7% more chat throughput** than stock hybrid DFlash2.
 
@@ -29,7 +66,8 @@ In a [separate 310 W experiment](FOUR-CLIENTS.md), one server handled four indep
 | Contribution | Credit |
 |---|---|
 | Inference engine, CUDA runtime integration, hybrid decoding and host KV caching | [Seppia](https://github.com/sfumato-ai/seppia) by Sfumato AI (ScrapeGraphAI Inc.) and contributors. [Business Source License 1.1](patches/LICENSE) |
-| Source used by our public builds | [Zeng Jiajun](https://github.com/zengjiajun0623) and the [Seppia fork at `f49050c`](https://github.com/zengjiajun0623/seppia/tree/f49050c08155100b75aa36db20d98ace8dd0c985). [build.sh](tools/build.sh) pins the archive and its checksum. |
+| Source for the single-stream builds | [Zeng Jiajun](https://github.com/zengjiajun0623) and the [Seppia fork at `f49050c`](https://github.com/zengjiajun0623/seppia/tree/f49050c08155100b75aa36db20d98ace8dd0c985). [build.sh](tools/build.sh) pins the archive and its checksum. |
+| Eight-stream release | [Sfumato AI’s upstream v0.8.5](https://github.com/sfumato-ai/seppia/releases/tag/v0.8.5) and [our launch and measurement recipe](SWARM.md) |
 | Model and quantization | The Qwen team’s [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) and [Unsloth’s UD-IQ4_XS GGUF and vision projector](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/d49b0dd682459a960efb39c685a03179c0d7d146). The four-client test disables vision. |
 | Speculative decoding | [RadixArk’s Qwen4 DFlash2 weights](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8), [Z Lab’s DFlash](https://github.com/z-lab/dflash) by [Jian Chen, Yesheng Liang and Zhijian Liu](https://arxiv.org/abs/2602.06036), and [SuffixDecoding](https://arxiv.org/abs/2411.04975) by Gabriele Oliaro, Zhihao Jia, Daniel Campos and Aurick Qiao |
 | Four-session research inspiration | Thanks to [Ash (@ashhart)](https://github.com/ashhart) for [HorizonKV](https://github.com/ashhart/HKV). Its [four-session experiment](https://github.com/ashhart/HKV/blob/main/reports/phase8_qwen4_35b_mem_receipt.json) motivated our test. We used Seppia’s own FP8 snapshots in host RAM. No HKV code was incorporated. |

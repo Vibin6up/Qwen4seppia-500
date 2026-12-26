@@ -1,5 +1,7 @@
 # RTX 3090 measurements · December 21, 2026
 
+For the **310 W concurrent benchmark**, use [the separate Seppia v0.8.5 release and swarm recipe](SWARM.md).
+
 **December 26 follow-up.** See [four long histories on one 310 W card](FOUR-CLIENTS.md) for the host-cache comparison and [six and eight clients](AGENT-LAYOUTS.md) for per-client rates, queue times and aggregate throughput. The December 21 single-stream measurements below are unchanged.
 
 We wanted the fastest *usable* single stream for conversation, code and tools. We kept sampled chat separate from greedy Python, checked answers alongside timing and measured the cost of reading a changed prompt separately. Each speed is for **one card serving one request at a time**. The numbers are local observations. Different prompts, power budgets and software stacks can change the ranking.
