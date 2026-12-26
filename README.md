@@ -1,5 +1,7 @@
 # Qwen4 × Seppia on one RTX 3090
 
+We assembled this experiment on top of [Sfumato AI’s Seppia](https://github.com/sfumato-ai/seppia), using [Zeng Jiajun’s fork](https://github.com/zengjiajun0623/seppia). Our additions focus on RTX 3090 tuning, checkpoint retention, serving and measurement. [Upstream credits and our changes](#upstream-credits-and-our-changes)
+
 **+45.9% chat throughput · 3.65× Python throughput** versus Qwen4-35B-A3B without a drafter. All three builds ran on the same **24 GiB RTX 3090 with a 250 W power limit**. The tuned build delivered **13.7% more chat throughput** than stock hybrid DFlash2.
 
 **Context window · 262,144 tokens (256K)** with `--ctx 262144` and FP8 KV cache on all three builds. The chat speeds below use 69–88 input tokens per prompt. The separate [long-edit benchmark](BENCHMARKS.md#prefix43--faster-first-content-after-late-edits) reached 28,205 input tokens.
@@ -15,6 +17,29 @@
 ¹ Median on short chats. Rates measure decode after first content. Including prompt and HTTP time, tuned chat reached **242.73 tok/s**. PUBLIC55 ran 193 synthetic requests per build, including 60 sampled conversations and six greedy Python tasks. One pass per setup, one stream, no reasoning. [Download the comparison CSV](results/public55.csv).
 
 The tuned build passed **6/6 Python exercises, 3/3 tool calls and 10/12 exact-format checks**. Its 184 streamed core answers matched our earlier Tune28+ controls by hash. Adaptive verification can change sampled replies relative to stock. These checks cover a small workload. Test your own prompts before switching.
+
+## Four long histories on one card
+
+In a [separate 310 W experiment](FOUR-CLIENTS.md), one server handled four independent histories of 261,644 input tokens each. With a 20 GiB **system RAM** cache, all four corrections reused their prefixes. The last correction reached first text in 2.56 s, down from 42.11 s in the 16 GiB trial. Seppia processed one request at a time. [Per-client and combined rates](FOUR-CLIENTS.md#throughput) include time spent waiting.
+
+## Upstream credits and our changes
+
+| Contribution | Credit |
+|---|---|
+| Inference engine, CUDA runtime integration, hybrid decoding and host KV caching | [Seppia](https://github.com/sfumato-ai/seppia) by Sfumato AI (ScrapeGraphAI Inc.) and contributors. [Business Source License 1.1](patches/LICENSE) |
+| Source used by our public builds | [Zeng Jiajun](https://github.com/zengjiajun0623) and the [Seppia fork at `f49050c`](https://github.com/zengjiajun0623/seppia/tree/f49050c08155100b75aa36db20d98ace8dd0c985). [build.sh](tools/build.sh) pins the archive and its checksum. |
+| Model and quantization | The Qwen team’s [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) and [Unsloth’s UD-IQ4_XS GGUF and vision projector](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/d49b0dd682459a960efb39c685a03179c0d7d146). The four-client test disables vision. |
+| Speculative decoding | [RadixArk’s Qwen4 DFlash2 weights](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8), [Z Lab’s DFlash](https://github.com/z-lab/dflash) by [Jian Chen, Yesheng Liang and Zhijian Liu](https://arxiv.org/abs/2602.06036), and [SuffixDecoding](https://arxiv.org/abs/2411.04975) by Gabriele Oliaro, Zhihao Jia, Daniel Campos and Aurick Qiao |
+| Four-session research inspiration | Thanks to [Ash (@ashhart)](https://github.com/ashhart) for [HorizonKV](https://github.com/ashhart/HKV). Its [four-session experiment](https://github.com/ashhart/HKV/blob/main/reports/phase8_qwen4_35b_mem_receipt.json) motivated our test. We used Seppia’s own FP8 snapshots in host RAM. No HKV code was incorporated. |
+
+**Our work here** includes the [serving changes, Tune28+ adaptive verification and CUDA specializations, PREFIX43 checkpoint policy and fixed policy selection](PATCHES.md), the [scorers](https://github.com/Vibin6up/Qwen4seppia-500/releases/tag/tune28-v1), build recipes, synthetic workloads and comparisons. [Strata](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) provided a separate comparison engine. [SharedPLE](https://github.com/Vibin6up/Qwen4-SharedPLE) is a related project for multiple processes. The four-client run used a single model process.
+
+<details>
+<summary>Libraries and further acknowledgments</summary>
+
+The [pinned engine’s third-party notices](https://github.com/zengjiajun0623/seppia/blob/f49050c08155100b75aa36db20d98ace8dd0c985/THIRD_PARTY_NOTICES.txt) cover [cpp-httplib](https://github.com/yhirose/cpp-httplib), [libwebp](https://github.com/webmproject/libwebp), the [llama.cpp](https://github.com/ggml-org/llama.cpp) Jinja runtime, [nlohmann/json](https://github.com/nlohmann/json), [spdlog](https://github.com/gabime/spdlog) with [fmt](https://github.com/fmtlib/fmt), [stb_image](https://github.com/nothings/stb), [utf8proc](https://github.com/JuliaStrings/utf8proc), [XGrammar](https://github.com/mlc-ai/xgrammar) and runtime libraries. See [Seppia’s research references](https://github.com/sfumato-ai/seppia#references--credits) for the wider lineage. Our [setup](REPRODUCE.md) also uses [NumPy](https://github.com/numpy/numpy), [CMake](https://github.com/Kitware/CMake), [Ninja](https://github.com/ninja-build/ninja) and [NVIDIA CUDA](https://developer.nvidia.com/cuda-toolkit).
+
+</details>
 
 ## Where the speed comes from
 
