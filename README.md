@@ -18,7 +18,9 @@ We assembled this experiment on top of [Sfumato AI’s Seppia](https://github.co
 
 The tuned build passed **6/6 Python exercises, 3/3 tool calls and 10/12 exact-format checks**. Its 184 streamed core answers matched our earlier Tune28+ controls by hash. Adaptive verification can change sampled replies relative to stock. These checks cover a small workload. Test your own prompts before switching.
 
-## Four long histories on one card
+## Four, six or eight histories on one card
+
+[Eight 128K clients and a mixed six-client layout](AGENT-LAYOUTS.md) passed 70/70 synthetic checks in separate trials on one 310 W RTX 3090 Founders Edition. The eight-client run delivered **132.56 tok/s combined** on new Python tuple edits with mock JSON arguments. Two 256K plus four 128K clients delivered **110.70 tok/s combined**. These rates include queue and input processing. The server generates one answer at a time.
 
 In a [separate 310 W experiment](FOUR-CLIENTS.md), one server handled four independent histories of 261,644 input tokens each. With a 20 GiB **system RAM** cache, all four corrections reused their prefixes. The last correction reached first text in 2.56 s, down from 42.11 s in the 16 GiB trial. Seppia processed one request at a time. [Per-client and combined rates](FOUR-CLIENTS.md#throughput) include time spent waiting.
 

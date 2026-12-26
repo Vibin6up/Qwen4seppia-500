@@ -1,22 +1,33 @@
-"""Reconstruct the HKV83 synthetic inputs offline. Does not contact any server."""
+"""Reconstruct long-context client inputs offline. Does not contact any server."""
 import argparse
 import hashlib
 import json
 
 
-def example(agent, task):
+LAYOUTS = {"four": "ABCD", "eight": "ABCDEFGH", "mixed": "ABCDEF"}
+
+
+def example(agent, task, layout="four"):
     """Return a list of chat messages and the expected answer for one client."""
-    if agent not in range(4) or task not in ("ramp", "read", "correct", "edit"):
+    if layout not in LAYOUTS or agent not in range(len(LAYOUTS[layout])):
+        raise ValueError("Unknown client or layout")
+    if task not in ("ramp", "read", "correct", "edit"):
         raise ValueError("Unknown client or task")
-    if task == "ramp" and agent != 0:
-        raise ValueError("Only A ran the ramp")
+    if task == "ramp" and (agent != 0 or layout != "four"):
+        raise ValueError("Only A in the four-client run used the ramp")
 
     n = 4436 if task == "ramp" else 17039
     a = 2192671 + 1192671 * agent
     b, c = a + 372549, a + 745098
+    workspace = "Workspace"
+    if layout != "four":
+        n = 17039 if layout == "mixed" and agent < 2 else 8769
+        a = 1100000 + 500731 * agent
+        b, c = a + 132739, a + 265478
+        workspace = "hk84 workspace" if layout == "eight" else "hk85 workspace"
     corrected = 9000000 + 157 * agent
     colors = ("blue", "green", "silver", "red", "purple")
-    lines = [f"Workspace {agent}. Read the audit log. The signed records for "
+    lines = [f"{workspace} {agent}. Read the audit log. The signed records for "
              "ORCHID, JUNIPER and MAPLE are important.\n"]
     inserts = {n // 30: ("ORCHID", a), n // 2: ("JUNIPER", b), n * 29 // 30: ("MAPLE", c)}
     for row in range(n):
@@ -50,14 +61,16 @@ def example(agent, task):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("client", choices=list("ABCD"))
+    parser.add_argument("client", choices=list("ABCDEFGH"))
+    parser.add_argument("--layout", choices=LAYOUTS, default="four")
     parser.add_argument("task", choices=["ramp", "read", "correct", "edit"])
     parser.add_argument("--body", action="store_true", help="Print just the local request JSON")
     args = parser.parse_args()
-    i = "ABCD".index(args.client)
-    if args.task == "ramp" and i:
-        parser.error("Use client A for the ramp")
-    messages, expected = example(i, args.task)
+    i = "ABCDEFGH".index(args.client)
+    try:
+        messages, expected = example(i, args.task, args.layout)
+    except ValueError as err:
+        parser.error(str(err))
     if args.body:
         print(json.dumps(dict(messages=messages, model="qwen4-35b-a3b", seed=8110+i,
                               max_tokens=192, temperature=0, stream=True,
