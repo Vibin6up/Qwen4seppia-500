@@ -6,6 +6,8 @@ SWARM87B–91B · December 26, 2026 · Founders Edition 24 GiB · 310 W enforced
 
 ## Long-history profile
 
+This section covers the queued PREFIX43 experiment. For overlapping long-context streams, use the [separate experimental source patches and measurement protocol](LONG-CONTEXT.md).
+
 For [four 256K histories](FOUR-CLIENTS.md) and [eight 128K histories](AGENT-LAYOUTS.md), build the separate `daily` profile and prepare the full assets using [the source recipe](REPRODUCE.md#2-build-and-fetch). The measured PREFIX43 executable had SHA-256 `4c4ef2cd26796314bc5a1f828bc9e4df044f78d29442089f6ff40810da5813ae`. Record your own build hash. Toolchains can differ. The recorded run used FP8 KV, host checkpoints, text only, a 262,144-token request ceiling including output and a 20 GiB system RAM checkpoint budget. The low point was only 480 MiB of free VRAM.
 
 ```bash

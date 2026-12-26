@@ -2,6 +2,19 @@
 
 We assembled the single-stream experiment on top of [Sfumato AI’s Seppia](https://github.com/sfumato-ai/seppia), using [Zeng Jiajun’s fork](https://github.com/zengjiajun0623/seppia). Our additions focus on RTX 3090 tuning, checkpoint retention, serving and measurement. [Upstream credits and our changes](#upstream-credits-and-our-changes)
 
+## Concurrent long histories at 310 W
+
+**Four 256K or eight 128K agents streamed together on one RTX 3090 Founders Edition.** Both layouts used a shared 1,048,576-token pool with Qwen4-35B-A3B UD-IQ4_XS and an experimental Seppia v0.8.5 build. Every follow-up group showed overlapping output from all clients.
+
+| Concurrent agents | Budget each | Initial tokens each | Mean worker tok/s | Aggregate tok/s | Long checks | Warm prefix hits | Short checks |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 256K | 261,644 | 47.877 | **186.346** | 20/20 | 16/16 | 11/12 |
+| 8 | 128K | 130,558 | 26.123 | **205.765** | 40/40 | 32/32 | 24/24 |
+
+Warm rates include waiting and input processing across four follow-ups. Initial fills took 247.08 s and 194.87 s respectively. One short coding answer hit the length cap. **The 1,117.12 tok/s result below used short prompts.** We have yet to reach 1,000 tok/s on these near-full histories. Restored speculative decoding faulted, so both rows use direct decoding after long cache hits.
+
+[See per-task and per-worker speeds, failures, patches and reproduction steps](LONG-CONTEXT.md)
+
 ## Long histories at 310 W
 
 **We did it! Eight 128K agents on a single RTX 3090!** 🚀❤️
@@ -20,6 +33,8 @@ Rates are aggregate output tok/s including queue and input processing. A dash me
 
 ## Concurrent generation at 310 W
 
+**Short prompts only.** The following results use a different executable and workload.
+
 **We did it! 🚀 Seppia broke 1,100 aggregate tok/s on a single RTX 3090**
 
 On December 26, 2026, one **24 GiB RTX 3090 Founders Edition with a 310 W limit** generated 6,785 output tokens in 6.07365 measured seconds at eight clients. This was **stock [Seppia v0.8.5](https://github.com/sfumato-ai/seppia/releases/tag/v0.8.5)** with Qwen4-35B-A3B UD-IQ4_XS, hybrid DFlash2 and multi-slot speculation. Our contribution was the configuration, matched workload and measurement. This run used no Tune28+ patches.
@@ -31,7 +46,7 @@ On December 26, 2026, one **24 GiB RTX 3090 Founders Edition with a 310 W limit*
 | 4 | 131,072 | 260.48 | **1,050.27** | 962.05 | 112 / 116 | 43/48 |
 | 8 | 131,072 | 141.47 | **1,117.12** | 1,037.60 | 199 / 546 | 43/48 |
 
-**How much context can each agent use?** The speed test used short synthetic prompts in a shared 128K pool. Actual per-client limits and performance at those lengths remain unmeasured. The separate [eight-agent history test](AGENT-LAYOUTS.md) used **130,558 input tokens each**, a 20 GiB system RAM cache and one active sequence at a time. It passed 40/40 and delivered 132.18 tok/s across four warm groups. Eight simultaneous 128K decodes remain untested.
+**How much context can each agent use?** The speed test used short synthetic prompts in a shared 128K pool. Actual per-client limits and performance at those lengths remain unmeasured. The separate [eight-agent history test](AGENT-LAYOUTS.md) used **130,558 input tokens each**, a 20 GiB system RAM cache and one active sequence at a time. It passed 40/40 and delivered 132.18 tok/s across four warm groups. For simultaneous streaming on near-full histories, see [the separate million-token experiment](LONG-CONTEXT.md).
 
 Four active clients led on edits at **1,348.81 tok/s**. Eight led across the mixed workload, with two checks lost and two gained versus solo. Passing tok/s counts only tokens from passing answers and includes all measured time. The checks cover format and structure. They cannot establish equivalent quality.
 
@@ -68,6 +83,7 @@ In a [separate 310 W experiment](FOUR-CLIENTS.md), one server handled four indep
 | Inference engine, CUDA runtime integration, hybrid decoding and host KV caching | [Seppia](https://github.com/sfumato-ai/seppia) by Sfumato AI (ScrapeGraphAI Inc.) and contributors. [Business Source License 1.1](patches/LICENSE) |
 | Source for the single-stream builds | [Zeng Jiajun](https://github.com/zengjiajun0623) and the [Seppia fork at `f49050c`](https://github.com/zengjiajun0623/seppia/tree/f49050c08155100b75aa36db20d98ace8dd0c985). [build.sh](tools/build.sh) pins the archive and its checksum. |
 | Eight-stream release | [Sfumato AI’s upstream v0.8.5](https://github.com/sfumato-ai/seppia/releases/tag/v0.8.5) and [our launch and measurement recipe](SWARM.md) |
+| Concurrent long histories | [Seppia v0.8.5](https://github.com/sfumato-ai/seppia/tree/v0.8.5) with our [host checkpoints and restored-decode controls](LONG-CONTEXT.md). [HorizonKV](https://github.com/ashhart/HKV) inspired the experiment. |
 | Model and quantization | The Qwen team’s [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) and [Unsloth’s UD-IQ4_XS GGUF and vision projector](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/d49b0dd682459a960efb39c685a03179c0d7d146). The four-client test disables vision. |
 | Speculative decoding | [RadixArk’s Qwen4 DFlash2 weights](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8), [Z Lab’s DFlash](https://github.com/z-lab/dflash) by [Jian Chen, Yesheng Liang and Zhijian Liu](https://arxiv.org/abs/2602.06036), and [SuffixDecoding](https://arxiv.org/abs/2411.04975) by Gabriele Oliaro, Zhihao Jia, Daniel Campos and Aurick Qiao |
 | Four-session research inspiration | Thanks to [Ash (@ashhart)](https://github.com/ashhart) for [HorizonKV](https://github.com/ashhart/HKV). Its [four-session experiment](https://github.com/ashhart/HKV/blob/main/reports/phase8_qwen4_35b_mem_receipt.json) motivated our test. We used Seppia’s own FP8 snapshots in host RAM. No HKV code was incorporated. |

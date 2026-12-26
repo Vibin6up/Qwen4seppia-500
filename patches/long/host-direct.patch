@@ -1,0 +1,318 @@
+diff --git a/src/engine/loop.cpp b/src/engine/loop.cpp
+index 606ffd3..b0b3280 100644
+--- a/src/engine/loop.cpp
++++ b/src/engine/loop.cpp
+@@ -65,7 +65,7 @@ KvPoolConfig make_pool_config(const models::BatchSpec& spec, kv::Format kv_fmt,
+     cfg.reserved_max_pages = std::max(1, spec.max_kv_pages);
+     cfg.mapped_pages = std::clamp(spec.mapped_kv_pages, 0, cfg.reserved_max_pages);
+     cfg.grow_step_pages = std::max(1, std::min(512, cfg.reserved_max_pages));
+-    cfg.checkpoint_slots = std::max(0, spec.checkpoint_slots);
++    cfg.checkpoint_slots = std::max(0, spec.cache_slots());
+     cfg.branch_mode = spec.branch_mode;
+     cfg.isolation = isolation;
+     cfg.kv_format = kv_fmt;
+@@ -1341,91 +1341,7 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
+             : full_aligned;
+     bool split_is_prompt_end = false;
+     if (active_req.req->cache_prompt) {
+-        while (next_split_idx < active_req.req->checkpoint_split_count) {
+-            const int raw_split =
+-                active_req.req->checkpoint_splits[static_cast<std::size_t>(next_split_idx)];
+-            const int aligned_split = snap_split(raw_split, page_tokens);
+-            if (aligned_split < min_ckpt_tokens || aligned_split <= active_req.prefill_pos ||
+-                aligned_split <= active_req.highest_saved_split ||
+-                aligned_split >= active_req.target_prefill_tokens) {
+-                ++next_split_idx;
+-                continue;
+-            }
+-            if (aligned_split < active_req.prefill_pos + chunk) {
+-                chunk = aligned_split - active_req.prefill_pos;
+-                split_to_save = aligned_split;
+-                ++next_split_idx;
+-            } else if (aligned_split == active_req.prefill_pos + chunk) {
+-                split_to_save = aligned_split;
+-                ++next_split_idx;
+-            }
+-            break;
+-        }
+-        if (split_to_save == 0 && !active_req.req->prefill_notified &&
+-            active_req.req->max_new_tokens > 0 &&
+-            batch_spec_.branch_mode == models::BranchMode::checkpointed &&
+-            batch_spec_.checkpoint_slots >= 2) {
+-            const SpillStats spill = runtime_.spill_stats();
+-            const int align = std::max(page_tokens, kv_pool_.config().min_prefix_align_tokens);
+-            int low_stride = math::align_up(k_mid_prefill_min_stride, align);
+-            if (aligned_end >= low_stride * 2) {
+-                const int pivot = math::align_up(k_hybrid_stride_pivot, low_stride);
+-                int high_stride = math::align_up(k_hybrid_high_stride, align);
+-                if (batch_spec_.checkpoint_slots <= 2) {
+-                    while (low_stride < (1 << 20) && static_cast<int64_t>(low_stride) * 2 < aligned_end) {
+-                        low_stride <<= 1;
+-                    }
+-                    high_stride = low_stride;
+-                } else if (aligned_end > pivot && aligned_end <= pivot * 2) {
+-                    low_stride = math::align_up(k_mid_prefill_min_stride * 2, align);
+-                    high_stride = low_stride;
+-                } else if (aligned_end > k_hybrid_high_scale_threshold) {
+-                    const int max_mid = std::clamp(batch_spec_.checkpoint_slots - 1, 1, 4);
+-                    while (high_stride < (1 << 20) &&
+-                           static_cast<int64_t>(high_stride) * (max_mid + 1) < aligned_end) {
+-                        high_stride <<= 1;
+-                    }
+-                }
+-                if (spill.is_active) {
+-                    const int spill_stride =
+-                        (spill.off_gpu_expert_bytes > 0)
+-                            ? models::compute_spilled_prefill_split_tokens(
+-                                  spill.off_gpu_expert_bytes, spill.measured_pcie_gbps)
+-                            : 32768;
+-                    high_stride = std::max(high_stride, math::align_up(spill_stride, align));
+-                    low_stride = high_stride;
+-                }
+-                const bool use_low =
+-                    (low_stride == high_stride) || (active_req.prefill_pos < pivot);
+-                const int local_stride = use_low ? low_stride : high_stride;
+-                const int raw_ladder =
+-                    use_low
+-                        ? ((active_req.prefill_pos / low_stride) + 1) * low_stride
+-                        : pivot + (((active_req.prefill_pos - pivot) / high_stride) + 1) * high_stride;
+-                const int next_ladder = snap_split(raw_ladder, align);
+-                const int tail_margin = std::max(
+-                    page_tokens * 2, spill.is_active ? (local_stride / 4) * 3 : local_stride / 4);
+-                const int end_next = active_req.prefill_pos + std::min(chunk, remaining_tokens);
+-                const bool near_saved = active_req.highest_saved_split > 0 &&
+-                                        (next_ladder - active_req.highest_saved_split) <= local_stride / 4;
+-                bool near_upcoming_explicit = false;
+-                if (next_split_idx < active_req.req->checkpoint_split_count) {
+-                    const int upcoming = snap_split(
+-                        active_req.req->checkpoint_splits[static_cast<std::size_t>(next_split_idx)],
+-                        page_tokens);
+-                    if (upcoming >= next_ladder && (upcoming - next_ladder) <= local_stride / 4) {
+-                        near_upcoming_explicit = true;
+-                    }
+-                }
+-                if (next_ladder >= min_ckpt_tokens && next_ladder > active_req.prefill_pos &&
+-                    next_ladder <= aligned_end - tail_margin && next_ladder <= end_next &&
+-                    !near_saved && !near_upcoming_explicit) {
+-                    if (next_ladder < end_next) chunk = next_ladder - active_req.prefill_pos;
+-                    split_to_save = next_ladder;
+-                    split_is_intermediate = true;
+-                }
+-            }
+-        }
++        next_split_idx = active_req.req->checkpoint_split_count;
+         if (split_to_save == 0 && !active_req.req->prefill_notified &&
+             batch_spec_.branch_mode == models::BranchMode::checkpointed &&
+             batch_spec_.checkpoint_slots > 0) {
+diff --git a/src/engine/loop_decode.cpp b/src/engine/loop_decode.cpp
+index 02794a3..8ca101f 100644
+--- a/src/engine/loop_decode.cpp
++++ b/src/engine/loop_decode.cpp
+@@ -1,3 +1,4 @@
++#include <cstdio>
+ #include "engine/loop.h"
+ 
+ #include "core/checked.h"
+@@ -1512,7 +1513,11 @@ void Loop::step_batched_decode() {
+         std::min(batch_spec_.max_neural_spec_slots, slot_caps.max_neural_slots);
+     const int max_suffix_slots =
+         std::min(batch_spec_.max_suffix_spec_slots, slot_caps.max_suffix_slots);
+-    const bool allow_spec = cfg_.use_multi_slot_spec && drafter_ != nullptr &&
++    const bool restored_batch = std::any_of(
++        decode_indices.begin(), decode_indices.end(), [&](std::size_t i) {
++            return active_[i]->req->stats.reused_tokens >= 65536;
++        });
++    const bool allow_spec = !restored_batch && cfg_.use_multi_slot_spec && drafter_ != nullptr &&
+                             drafter_max_tokens > 0 && eff_verify_cap > active_decode_count &&
+                             !(active_decode_count >= 2 &&
+                               batch_draft_policy_.is_batch_spec_paused());
+@@ -2115,6 +2120,10 @@ void Loop::step_batched_decode() {
+                              (any_neural_eligible || wants_reanchor);
+ 
+     const auto step_t0 = now();
++    if (restored_batch) {
++        std::fprintf(stderr, "restored decode active=%d rows=%d spec=0 graph=0\n",
++                     active_decode_count, row_cursor);
++    }
+     const models::BatchResult batch_result = runtime_.step_batch(models::BatchRequest{
+         .bucket_slots = bucket_slots,
+         .verify_bucket_rows = verify_bucket_rows,
+@@ -2129,7 +2138,7 @@ void Loop::step_batched_decode() {
+         .bitmasks_host = any_bitmask ? bitmasks_host_ptr : nullptr,
+         .bitmask_stride_words = any_bitmask ? bitmask_stride_words : 0,
+         .record_taps = record_taps,
+-        .allow_graph = true,
++        .allow_graph = !restored_batch,
+     });
+     const auto step_t1 = now();
+     double gate_step_ms = 0.0;
+diff --git a/src/models/common/batch.h b/src/models/common/batch.h
+index c897b8b..57a611a 100644
+--- a/src/models/common/batch.h
++++ b/src/models/common/batch.h
+@@ -102,6 +102,11 @@ struct BatchSpec {
+     bool has_offloaded_experts = false;
+     bool supports_device_drafts = false;
+     bool supports_batch_trees = false;
++    int host_checkpoint_slots = 0;
++
++    constexpr int cache_slots() const noexcept {
++        return host_checkpoint_slots > 0 ? host_checkpoint_slots : checkpoint_slots;
++    }
+ 
+     constexpr bool supports_batching() const noexcept { return max_slots > 1; }
+     constexpr bool supports_packed_prefill() const noexcept {
+diff --git a/src/models/qwen4/forward.cpp b/src/models/qwen4/forward.cpp
+index 4eae5a2..065627c 100644
+--- a/src/models/qwen4/forward.cpp
++++ b/src/models/qwen4/forward.cpp
+@@ -1,3 +1,4 @@
++#include <cstdio>
+ #include "models/common/head_policy.h"
+ #include "models/qwen4/internal.h"
+ 
+@@ -3972,7 +3973,8 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
+     const bool use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
+     const int short_bucket_rows =
+         static_cast<int>(pick_step_row_bucket(total, cfg_.facts.vram_bytes));
+-    if (!has_images && paged && req.start_pos > 0 && total <= k_short_prefill_tokens &&
++    if (!state_->kv_resident.is_active() && !has_images && paged &&
++        req.start_pos > 0 && total <= k_short_prefill_tokens &&
+         !req.cancel.is_requested() &&
+         state_->batch_pool_initialized && (!state_->has_ple || use_uva_ple) &&
+         short_bucket_rows <= state_->batch_logits_rows && state_->dev_batch_tokens != nullptr &&
+@@ -4293,6 +4295,11 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
+         cuda::sync_setup(stream_.get());
+         encoded_imgs.clear();
+     }
++    if (state_->kv_resident.is_active() && req.start_pos >= 65536 && total <= 256) {
++        cuda::sync_download(stream_.get());
++        std::fprintf(stderr, "tail prefill synced slot=%d pos=%d tokens=%d\n",
++                     slot_id, req.start_pos, total);
++    }
+     return PrefillResult{req.wants_logits ? last_logits_ptr : nullptr, done, false};
+ }
+ 
+@@ -4300,7 +4307,9 @@ std::vector<PrefillResult> Qwen4Runtime::prefill_batch(std::span<const PrefillRe
+                                                        draft::Drafter* drafter) {
+     if (reqs.empty()) return {};
+     if (reqs.size() == 1) return {prefill(reqs[0], drafter)};
+-    if (weights_->spill_moe != nullptr) return ModelRuntime::prefill_batch(reqs, drafter);
++    if (state_->kv_resident.is_active() || weights_->spill_moe != nullptr) {
++        return ModelRuntime::prefill_batch(reqs, drafter);
++    }
+ 
+     const bool use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
+     bool all_small_graphed =
+diff --git a/src/models/qwen4/internal.h b/src/models/qwen4/internal.h
+index 464ea8e..7dc5081 100644
+--- a/src/models/qwen4/internal.h
++++ b/src/models/qwen4/internal.h
+@@ -456,6 +456,14 @@ struct State {
+     int max_pages_per_slot = 0;
+     int fitted_spec_verify_rows = 0;
+     int checkpoint_slots = 0;
++    struct Endpoint {
++        std::vector<std::byte> bytes;
++        std::vector<int32_t> metadata;
++        int pos = 0;
++        unsigned generation = 0;
++        bool ready = false;
++    };
++    std::vector<Endpoint> endpoint_bank;
+     bool batch_pool_initialized = false;
+     int64_t kv_k_page_stride = 0;
+     int64_t kv_v_page_stride = 0;
+diff --git a/src/models/qwen4/state.cpp b/src/models/qwen4/state.cpp
+index df388dd..b1e4b29 100644
+--- a/src/models/qwen4/state.cpp
++++ b/src/models/qwen4/state.cpp
+@@ -21,6 +21,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
++#include <cstdio>
+ #include <vector>
+ 
+ namespace seppia::models::qwen4 {
+@@ -82,6 +83,9 @@ BatchSpec Qwen4Runtime::batch_spec() const noexcept {
+     s.checkpoint_slots = state_->batch_pool_initialized
+                              ? state_->checkpoint_slots
+                              : (has_rec ? k_max_checkpoint_slots : 0);
++    if (state_->batch_pool_initialized && !state_->endpoint_bank.empty()) {
++        s.host_checkpoint_slots = static_cast<int>(state_->endpoint_bank.size());
++    }
+     s.kv_page_bytes = kv_page_bytes_total();
+     s.slot_state_bytes = measure_slot_state_bytes();
+     const std::size_t sampler_slot_b = models::Sampler::per_slot_state_bytes(model_.vocab_size);
+@@ -611,6 +615,12 @@ void Qwen4Runtime::init_batch_pool(const PoolConfig& cfg) {
+     resize_mtp_drafter_ctx(drafter_, total_ctx);
+     kernels::dense::q8_1_prewarm_scratch(stream_.get());
+     state_->mapped_kv_pages = math::ceil_div(state_->mapped_ctx, kernels::attn::k_kv_page_tokens);
++    state_->endpoint_bank.clear();
++    if (state_->kv_resident.is_active() && state_->checkpoint_slots == 1 &&
++        (state_->max_slots == 4 || state_->max_slots == 8)) {
++        state_->endpoint_bank.resize(static_cast<std::size_t>(state_->max_slots));
++        std::fprintf(stderr, "endpoint bank=%d device_reserved=1\n", state_->max_slots);
++    }
+     state_->batch_pool_initialized = true;
+ }
+ 
+@@ -726,6 +736,57 @@ void Qwen4Runtime::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
+ }
+ 
+ void Qwen4Runtime::copy_slot(SlotRef dst_ref, SlotRef src_ref) {
++    const bool save = dst_ref.kind == SlotKind::checkpoint;
++    const bool load = src_ref.kind == SlotKind::checkpoint;
++    auto& bank = state_->endpoint_bank;
++    if (!bank.empty() && (save || load)) {
++        SEPPIA_CHECK(save != load, "qwen4: invalid host checkpoint direction");
++        const auto active = save ? src_ref : dst_ref;
++        const int cid = save ? dst_ref.id : src_ref.id;
++        SEPPIA_CHECK(cid >= 0 && static_cast<std::size_t>(cid) < bank.size(),
++                     "qwen4: host checkpoint outside bank");
++        const auto slot = static_cast<std::size_t>(resolve_phys_slot(*state_, active));
++        auto& rec = bank[static_cast<std::size_t>(cid)];
++        Stream stream = stream_.get();
++        cuda::PackPlan plan;
++        SEPPIA_CHECK(describe_page_segments({}, active, plan) && plan.total_bytes > 0 &&
++                         plan.total_bytes <= (256u << 20),
++                     "qwen4: invalid endpoint layout");
++        if (save) {
++            rec.ready = false;
++            rec.bytes.resize(plan.total_bytes);
++            rec.metadata = pack_slot_metadata(active);
++            rec.pos = state_->host_slot_pos.at(slot);
++        }
++        SEPPIA_CHECK((save || rec.ready) && rec.bytes.size() == plan.total_bytes,
++                     "qwen4: incomplete endpoint");
++        prepare_page_transfer(stream, active);
++        std::size_t offset = 0;
++        for (const auto& seg : plan.segments) {
++            SEPPIA_CHECK(seg.bytes <= rec.bytes.size() - offset, "qwen4: invalid endpoint segment");
++            auto* host = rec.bytes.data() + offset;
++            if (save) {
++                CUDA_CHECK(cudaMemcpyAsync(host, seg.ptr, seg.bytes, cudaMemcpyDeviceToHost, stream));
++            } else {
++                CUDA_CHECK(cudaMemcpyAsync(seg.ptr, host, seg.bytes, cudaMemcpyHostToDevice, stream));
++            }
++            offset += seg.bytes;
++        }
++        SEPPIA_CHECK(offset == rec.bytes.size(), "qwen4: incomplete endpoint copy");
++        if (load) finalize_page_unpack(stream, active);
++        cuda::sync_download(stream);
++        if (load) {
++            unpack_slot_metadata(active, rec.metadata);
++            state_->host_slot_pos.at(slot) = rec.pos;
++        } else {
++            ++rec.generation;
++            rec.ready = true;
++        }
++        std::fprintf(stderr, "endpoint %s id=%d gen=%u active=%d bytes=%zu synced=1\n",
++                     save ? "store" : "load", cid, rec.generation, active.id, offset);
++        return;
++    }
++
+     const int dst = resolve_phys_slot(*state_, dst_ref);
+     const int src = resolve_phys_slot(*state_, src_ref);
+     if (dst == src) return;
