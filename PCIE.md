@@ -65,6 +65,29 @@ The 300 W cache trials used the 16-row binary. Additional experimental executabl
 | Reverse short slices | `0b9633ea9c92f4f6095441f397ce78f32ba9c0c32b0ec7512cae68ff5d6f372f` |
 | 24 rows | `9e0bc88f25bf59db19346fd35379480d665274ada6cd5794ea9bc0b0c85d9d14` |
 
+## Scheduling at 300 W
+
+We compared two scheduling changes on the ASUS with the same 139,264-position resident window, GPU-resident experts and a maximum of 16 rows per attention group. The two fixed-width controls come from the prior batch. Each configuration ran once, so small differences need a repeat.
+
+| Verification policy | Warm aggregate tok/s | Mean worker tok/s | Recall | Correction | New edit | Repeated edit |
+|---|---:|---:|---:|---:|---:|---:|
+| 16 rows | 426.91 | 54.76 | 383.04 | 280.19 | 419.16 | 557.48 |
+| 24 rows | 428.36 | 54.19 | 346.84 | 251.28 | 443.11 | 598.57 |
+| 16 to 24 rows | 428.59 | 54.61 | 368.89 | 270.23 | 426.32 | 577.72 |
+
+Dynamic width kept the 16-row cap until every active worker had generated at least 24 tokens. It then allowed 24 rows, while keeping each attention group at 16 or fewer. It used the higher cap on 34 of 93 steps, all during edits, and filled all 24 rows on 30 of those steps. Its four warm waves took 3.5465 seconds versus 3.5484 for fixed 24 rows. **That 1.9 ms gap is effectively a tie.** Fixed 16 rows remained fastest on recall and corrections. Fixed 24 rows led on both edit tasks.
+
+**Excluded attempt.** A separate 24-row build shortened the pause before retrying speculative decoding from 32 to four steps. It passed 24/24 short checks and 31/32 attempted long checks. One new edit failed exact matching and stopped the test before the repeated edit. Across 41 measured speculative rounds, six fell below the speed threshold. None were consecutive. The policy requires four in a row. We verified the trigger offline with synthetic timing. Its effect on live speed remains unknown, and we cannot attribute the edit failure to the shorter pause.
+
+All rates in the table are output tokens per second including first text. All three completed configurations passed 40/40 long and 24/24 short checks. The long workload uses eight distinct synthetic histories. It tests recall, corrections and structured edits. The short coding checks only evaluate structure.
+
+Experimental executable SHA-256 values follow.
+
+| Build | SHA-256 |
+|---|---|
+| 24 rows, shorter pause | `ac0e6666ff9892ed18b2645f492afd1a612567d289bf912e837c8ce03599b895` |
+| 16 to 24 rows | `c11897b4bca08d1ebbb29ab471b1f6cdef14e4709c8efe89fcb653eaeba0cda2` |
+
 ## Research configuration and credit
 
 Built on [Sfumato AI's Seppia v0.8.5](https://github.com/sfumato-ai/seppia/releases/tag/v0.8.5) with Qwen4-35B-A3B UD-IQ4_XS and hybrid DFlash2. See [model, drafter and upstream credits](README.md#upstream-credits-and-our-changes). [HorizonKV](https://github.com/ashhart/HKV) informed the investigation. These measurements use a modified Seppia resident cache backed by host RAM with disk KV disabled. They do not benchmark HorizonKV itself.

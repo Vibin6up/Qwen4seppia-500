@@ -2,21 +2,28 @@
 
 We assembled the single-stream experiment on top of [Sfumato AI’s Seppia](https://github.com/sfumato-ai/seppia), using [Zeng Jiajun’s fork](https://github.com/zengjiajun0623/seppia). Our additions focus on RTX 3090 tuning, checkpoint retention, serving and measurement. [Upstream credits and our changes](#upstream-credits-and-our-changes)
 
+## Best measured rates by workload
+
+| Workload | Agents | Aggregate tok/s | Checks | One RTX 3090 |
+|---|---:|---:|---:|---|
+| [Warm follow-ups with 128K per agent](PCIE.md#scheduling-at-300-w) | 8 | **428.59** | 32/32 | ASUS Turbo · 300 W |
+| [Short prompts, mixed tasks](SWARM.md) | 8 | **1,117.12** | 43/48 | Founders Edition · 310 W |
+| [Short Python edits only](results/swarm.csv) | 4 | **1,348.81** | 16/16 | Founders Edition · 310 W |
+
+All three rates include the wait for first text. The short tests used stock Seppia and a shared 128K pool. The long test used an experimental build and a 1,048,576-token pool with checkpoints in system RAM. The workloads have different scoring rules.
+
 ## Eight concurrent agents with 128K each
 
-**425.09 aggregate tok/s on one 24 GiB RTX 3090 at 275 W**, including the wait for first text. Each agent started with 130,558 tokens. All eight streamed together on each of four follow-ups. Initial history loading was serial.
+**428.59 tok/s combined, 54.61 tok/s per worker on average** with 16 to 24 rows. Each agent started with 130,558 tokens. The server loaded those histories serially, then all eight streamed together on each of four warm follow-ups. Those follow-ups produced 1,520 tokens in 3.5465 seconds. The full run passed 40/40 long and 24/24 short synthetic checks.
 
-| Same experimental Seppia build | PCIe 3.0 ×16 · 310 W | PCIe 4.0 ×16 · 275 W |
+| Warm task | Aggregate tok/s in this run | Median first text |
 |---|---:|---:|
-| Warm aggregate tok/s | 286.02 | 425.09 |
-| Mean worker tok/s | 36.52 | 54.13 |
-| Median first text on a new edit | 886 ms | 516 ms |
-| Long checks | 40/40 | 40/40 |
-| Short checks | 23/24 | 22/24 |
+| Cached recall | 368.89 | 209 ms |
+| Correction | 270.23 | 425 ms |
+| New edit | 426.32 | 528 ms |
+| Repeated edit | 577.72 | 180 ms |
 
-The faster system also had a different CPU, memory and card. It missed one additional short coding check. [See the PCIe measurements, limitations and experimental configuration](PCIE.md). This research build differs from both public launchers below. The 1,117 tok/s result used short prompts.
-
-**300 W follow-up.** The same 16-row build reached 426.91 warm tok/s. A 24-row variant reached **428.36 tok/s**, averaging 54.19 per worker. Both passed 40/40 long and 24/24 short checks. The 24-row version saved only 12 ms across all four waves, with faster edits and slower recall and corrections. We also found that the two systems above differed in expert placement. [See the cache tests and coding investigation](PCIE.md#what-changed-at-300-w-on-the-asus).
+The dynamic run finished just 1.9 ms ahead of fixed 24 rows across all four waves. Treat them as tied. A separate fixed 16-row executable reached **425.09 tok/s at 275 W** and **426.91 tok/s at 300 W** on the ASUS. The Founders Edition system reached 286.02 tok/s at 310 W. CPU, PCIe generation, RAM and expert placement also differed between hosts. [Measurements, coding failures and build limits](PCIE.md). The public launchers below cover the short test and the earlier queued setup. The concurrent long-history engine remains experimental.
 
 ## Long histories at 310 W
 
