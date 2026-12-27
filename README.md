@@ -2,6 +2,20 @@
 
 We assembled the single-stream experiment on top of [Sfumato AI’s Seppia](https://github.com/sfumato-ai/seppia), using [Zeng Jiajun’s fork](https://github.com/zengjiajun0623/seppia). Our additions focus on RTX 3090 tuning, checkpoint retention, serving and measurement. [Upstream credits and our changes](#upstream-credits-and-our-changes)
 
+## Eight concurrent agents with 128K each
+
+**425.09 aggregate tok/s on one 24 GiB RTX 3090 at 275 W**, including the wait for first text. Each agent started with 130,558 tokens. All eight streamed together on each of four follow-ups. Initial history loading was serial.
+
+| Same experimental Seppia build | PCIe 3.0 ×16 · 310 W | PCIe 4.0 ×16 · 275 W |
+|---|---:|---:|
+| Warm aggregate tok/s | 286.02 | 425.09 |
+| Mean worker tok/s | 36.52 | 54.13 |
+| Median first text on a new edit | 886 ms | 516 ms |
+| Long checks | 40/40 | 40/40 |
+| Short checks | 23/24 | 22/24 |
+
+The faster system also had a different CPU, memory and card. It missed one additional short coding check. [See the PCIe measurements, limitations and experimental configuration](PCIE.md). This research build differs from both public launchers below. The 1,117 tok/s result used short prompts.
+
 ## Long histories at 310 W
 
 **We did it! Eight 128K agents on a single RTX 3090!** 🚀❤️
@@ -31,7 +45,7 @@ On December 26, 2026, one **24 GiB RTX 3090 Founders Edition with a 310 W limit*
 | 4 | 131,072 | 260.48 | **1,050.27** | 962.05 | 112 / 116 | 43/48 |
 | 8 | 131,072 | 141.47 | **1,117.12** | 1,037.60 | 199 / 546 | 43/48 |
 
-**How much context can each agent use?** The speed test used short synthetic prompts in a shared 128K pool. Actual per-client limits and performance at those lengths remain unmeasured. The separate [eight-agent history test](AGENT-LAYOUTS.md) used **130,558 input tokens each**, a 20 GiB system RAM cache and one active sequence at a time. It passed 40/40 and delivered 132.18 tok/s across four warm groups. Eight simultaneous 128K decodes remain untested.
+**How much context can each agent use?** The speed test used short synthetic prompts in a shared 128K pool. Actual per-client limits and performance at those lengths remain unmeasured. The separate [eight-agent history test](AGENT-LAYOUTS.md) used **130,558 input tokens each**, a 20 GiB system RAM cache and one active sequence at a time. It passed 40/40 and delivered 132.18 tok/s across four warm groups. The [later 128K concurrency test](PCIE.md) used a separate experimental build.
 
 Four active clients led on edits at **1,348.81 tok/s**. Eight led across the mixed workload, with two checks lost and two gained versus solo. Passing tok/s counts only tokens from passing answers and includes all measured time. The checks cover format and structure. They cannot establish equivalent quality.
 

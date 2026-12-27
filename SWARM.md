@@ -75,7 +75,7 @@ The [client](tools/swarm_bench.py) uses a fixed loopback endpoint, a checked war
 | [HKV84](AGENT-LAYOUTS.md) | 8 × 130,558 initial input tokens, 20 GiB host checkpoints | One sequence, queued turns | 132.18 across warm groups | 40/40 including initial reads |
 | SWARM87B | 131,072 shared tokens, short inputs, 6 GiB host cache | Eight overlapping streams observed | 1,117.12 on the short mix | 43/48 |
 
-The long-history configuration used a 262,144-token server window and FP8 KV. The client kept full transcripts and submitted at most four requests at once. The concurrent experiment used INT8 KV. A 16,384-token equal share in that configuration is a planning estimate. Neither experiment measured eight simultaneous 128K streams. The tasks, scoring and timings differ, so the two rates cannot establish a speedup.
+The long-history configuration used a 262,144-token server window and FP8 KV. The client kept full transcripts and submitted at most four requests at once. The concurrent experiment used INT8 KV. A 16,384-token equal share in that configuration is a planning estimate. A [separate experimental build](PCIE.md) subsequently measured eight simultaneous 128K streams. The tasks, scoring and timings differ, so the two rates cannot establish a speedup.
 
 ## Five engines
 
