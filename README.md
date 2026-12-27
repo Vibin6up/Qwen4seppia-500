@@ -6,24 +6,30 @@ We assembled the single-stream experiment on top of [Sfumato AI’s Seppia](http
 
 | Workload | Agents | Aggregate tok/s | Checks | One RTX 3090 |
 |---|---:|---:|---:|---|
-| [Warm follow-ups with 128K per agent](PCIE.md#scheduling-at-300-w) | 8 | **428.59** | 32/32 | ASUS Turbo · 300 W |
+| [Warm follow-ups with 128K per agent](LONG-CONTEXT.md) | 8 | **428.91** | 32/32 | ASUS Turbo · 275 W |
 | [Short prompts, mixed tasks](SWARM.md) | 8 | **1,117.12** | 43/48 | Founders Edition · 310 W |
 | [Short Python edits only](results/swarm.csv) | 4 | **1,348.81** | 16/16 | Founders Edition · 310 W |
 
 All three rates include the wait for first text. The short tests used stock Seppia and a shared 128K pool. The long test used an experimental build and a 1,048,576-token pool with checkpoints in system RAM. The workloads have different scoring rules.
 
-## Eight concurrent agents with 128K each
+## One, four and eight active agents at 275 W
 
-**428.59 tok/s combined, 54.61 tok/s per worker on average** with 16 to 24 rows. Each agent started with 130,558 tokens. The server loaded those histories serially, then all eight streamed together on each of four warm follow-ups. Those follow-ups produced 1,520 tokens in 3.5465 seconds. The full run passed 40/40 long and 24/24 short synthetic checks.
+**One agent completed the four 256K follow-ups in 0.76 seconds. Eight agents completed 32 follow-ups in 3.54 seconds.** We used the same experimental Seppia executable, Qwen4-35B-A3B UD-IQ4_XS weights and hybrid DFlash2 on a single ASUS Turbo RTX 3090. All clients streamed together on every multi-agent follow-up.
 
-| Warm task | Aggregate tok/s in this run | Median first text |
-|---|---:|---:|
-| Cached recall | 368.89 | 209 ms |
-| Correction | 270.23 | 425 ms |
-| New edit | 426.32 | 528 ms |
-| Repeated edit | 577.72 | 180 ms |
+| Active agents | Budget each | Initial tokens each | Mean tok/s per agent | Aggregate tok/s | Median first text | Warm checks |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 256K | 261,644 | 252.74 | **249.80** | 57 ms | 4/4 |
+| 1 | 512K | 523,788 | 235.46 | **230.52** | 69 ms | 4/4 |
+| 4 | 256K | 261,644 | 91.29 | **357.63** | 183 ms | 16/16 |
+| 8 | 128K | 130,558 | 54.25 | **428.91** | 318 ms | 32/32 |
 
-The dynamic run finished just 1.9 ms ahead of fixed 24 rows across all four waves. Treat them as tied. A separate fixed 16-row executable reached **425.09 tok/s at 275 W** and **426.91 tok/s at 300 W** on the ASUS. The Founders Edition system reached 286.02 tok/s at 310 W. CPU, PCIe generation, RAM and expert placement also differed between hosts. [Measurements, coding failures and build limits](PCIE.md). The public launchers below cover the short test and the earlier queued setup. The concurrent long-history engine remains experimental.
+**One agent also read 1,048,076 tokens in one prompt.** Initial recall took 388.90 seconds. Cached recall reached 107.59 tok/s and the correction reached 91.12 tok/s. The edit added two labels around the correct values and failed the exact format check. Testing stopped before the repeat, so the 1M trial has no four-task rate. [See the partial result and RAM estimate](LONG-CONTEXT.md).
+
+In each completed run above, every agent returned 190 tokens across recall, a correction, a new edit and a repeated edit. Per-agent rates use each request's own elapsed time. Aggregate includes the time to start and finish each group, even for one agent. Both include first text and exclude initial loading. The eight-agent run used shorter histories. The runs in the table passed all long checks. One of four short Python responses failed to parse in the four-agent run.
+
+The eight-agent result repeated at **427.83 tok/s**. An earlier [300 W scheduling trial](PCIE.md#scheduling-at-300-w) reached 428.59 tok/s with a different build. These small differences do not establish a power or speed advantage.
+
+[Cold loads, task results, memory use and test inputs](LONG-CONTEXT.md) · [Earlier PCIe comparison](PCIE.md)
 
 ## Long histories at 310 W
 
@@ -93,7 +99,7 @@ In a [separate 310 W experiment](FOUR-CLIENTS.md), one server handled four indep
 | Eight-stream release | [Sfumato AI’s upstream v0.8.5](https://github.com/sfumato-ai/seppia/releases/tag/v0.8.5) and [our launch and measurement recipe](SWARM.md) |
 | Model and quantization | The Qwen team’s [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) and [Unsloth’s UD-IQ4_XS GGUF and vision projector](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/d49b0dd682459a960efb39c685a03179c0d7d146). The four-client test disables vision. |
 | Speculative decoding | [RadixArk’s Qwen4 DFlash2 weights](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8), [Z Lab’s DFlash](https://github.com/z-lab/dflash) by [Jian Chen, Yesheng Liang and Zhijian Liu](https://arxiv.org/abs/2602.06036), and [SuffixDecoding](https://arxiv.org/abs/2411.04975) by Gabriele Oliaro, Zhihao Jia, Daniel Campos and Aurick Qiao |
-| Four-session research inspiration | Thanks to [Ash (@ashhart)](https://github.com/ashhart) for [HorizonKV](https://github.com/ashhart/HKV). Its [four-session experiment](https://github.com/ashhart/HKV/blob/main/reports/phase8_qwen4_35b_mem_receipt.json) motivated our test. We used Seppia’s own FP8 snapshots in host RAM. No HKV code was incorporated. |
+| Four-session research inspiration | Thanks to [Ash (@ashhart)](https://github.com/ashhart) for [HorizonKV](https://github.com/ashhart/HKV). Its [four-session experiment](https://github.com/ashhart/HKV/blob/main/reports/phase8_qwen4_35b_mem_receipt.json) motivated our test. The queued tests used Seppia’s FP8 snapshots. The [active-agent tests](LONG-CONTEXT.md) used modified Seppia resident INT8 KV backed by RAM. No HKV code was incorporated. |
 
 **Our work here** includes the [serving changes, Tune28+ adaptive verification and CUDA specializations, PREFIX43 checkpoint policy and fixed policy selection](PATCHES.md), the [scorers](https://github.com/Vibin6up/Qwen4seppia-500/releases/tag/tune28-v1), build recipes, synthetic workloads and comparisons. [Strata](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) provided a separate comparison engine. [SharedPLE](https://github.com/Vibin6up/Qwen4-SharedPLE) is a related project for multiple processes. The four-client run used a single model process.
 

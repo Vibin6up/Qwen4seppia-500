@@ -39,6 +39,21 @@ class FourClients(unittest.TestCase):
         self.assertEqual(len(pairs), 3 * count)
         self.assertEqual(digest("".join(sorted(pairs))), expected)
 
+    def test_solo(self):
+        for layout, fingerprint in (
+            ("solo256", "92f449dde31e841697b134f5afb76244c6befde63b93907004868e0f97a34c6d"),
+            ("solo512", "c080e424f2c3ed38b252eeee87417fcef856673e56c1849a29c20ab2334994e6"),
+            ("solo1m", "7a61d758baa7742506a9de26f0619ad1f0e6a747206bbd612453c9c65d951cd3"),
+        ):
+            with self.subTest(layout=layout):
+                self.check_layout(layout, 1, fingerprint)
+                with self.assertRaises(ValueError):
+                    example(1, "read", layout)
+                with self.assertRaises(ValueError):
+                    example(0, "ramp", layout)
+        for task in ("read", "correct", "edit"):
+            self.assertEqual(example(0, task, "solo256"), example(0, task, "four"))
+
     def test_eight(self):
         self.check_layout("eight", 8,
                           "2d3d933ba6aef90b773be217e9643c5c53c909f17e9ce178716ac6867ed6418c")
