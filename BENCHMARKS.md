@@ -1,5 +1,7 @@
 # RTX 3090 measurements · December 21, 2026
 
+For the **275 W Lane134 experiments**, use the [build and replay guide](LANE134.md) and [nine-profile scorecard](SCORECARD.md).
+
 For the **310 W concurrent benchmark**, use [the separate Seppia v0.8.5 release and swarm recipe](SWARM.md).
 
 **December 26 follow-up.** See [four long histories on one 310 W card](FOUR-CLIENTS.md) for the host-cache comparison and [six and eight clients](AGENT-LAYOUTS.md) for per-client rates, queue times and aggregate throughput. The December 21 single-stream measurements below are unchanged.

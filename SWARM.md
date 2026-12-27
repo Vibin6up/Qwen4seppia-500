@@ -1,5 +1,7 @@
 # Seppia concurrent decoding on a single RTX 3090
 
+For the **275 W Lane134 experiments**, use the [build and replay guide](LANE134.md) and [nine-profile scorecard](SCORECARD.md).
+
 SWARM87B–91B · December 26, 2026 · Founders Edition 24 GiB · 310 W enforced limit
 
 **Pick four streams for interactive edits or eight for bulk throughput on this workload.** Moving from four to eight gained 6.4% across the mix but raised p95 time to first text from 116 ms to 546 ms. At eight streams Seppia passed 12/16 mock calls. QEngine and ChriZzn passed all 16. Choose a workload before choosing an engine.

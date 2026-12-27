@@ -1,5 +1,9 @@
 # Qwen4 × Seppia on one RTX 3090
 
+**Reproduce the 275 W long-context runs** · [Lane134 build and replay](LANE134.md) · [Scorecard for nine profiles](SCORECARD.md) · [CSV](scorecard.csv) · [Checksums](LANE134.sha256)
+
+Lane134 includes a source patch for [Sfumato AI’s Seppia v0.8.5](https://github.com/sfumato-ai/seppia/releases/tag/v0.8.5) under the [Business Source License 1.1](patches/LICENSE), a launcher and a synthetic benchmark client. Choose `eight` for eight concurrent 128K histories or `solo3m` for the single-agent extrapolation. The [earlier Tune28+ release](https://github.com/Vibin6up/Qwen4seppia-500/releases/tag/tune28-v1) supplies the single-stream scorers only.
+
 We assembled the single-stream experiment on top of [Sfumato AI’s Seppia](https://github.com/sfumato-ai/seppia), using [Zeng Jiajun’s fork](https://github.com/zengjiajun0623/seppia). Our additions focus on RTX 3090 tuning, checkpoint retention, serving and measurement. [Upstream credits and our changes](#upstream-credits-and-our-changes)
 
 ## Best measured rates by workload
@@ -16,7 +20,7 @@ All three rates include the wait for first text. The short tests used stock Sepp
 
 One ASUS Turbo RTX 3090 processed **3,145,217 input tokens in a single request** using an INT8 KV mirror in host RAM. These synthetic probes exceed Qwen4's declared 1,048,576 positions. Each run checked three embedded records, a correction and exact edits. They do not establish general accuracy beyond the declared range.
 
-| Single-agent budget | Initial input | First answer | Warm tok/s | Warm first text p50 | Checks |
+| Single-agent budget | Initial input | Cold group wall | Warm tok/s | Warm first text p50 | Checks |
 |---|---:|---:|---:|---:|---:|
 | 1M | 1,048,076 | 6m 27.5s | 171.83 | 90 ms | 8/8 |
 | 2M | 2,096,640 | 20m 07s | **156.97** | 140 ms | 8/8 |
@@ -84,7 +88,7 @@ On December 26, 2026, one **24 GiB RTX 3090 Founders Edition with a 310 W limit*
 | 4 | 131,072 | 260.48 | **1,050.27** | 962.05 | 112 / 116 | 43/48 |
 | 8 | 131,072 | 141.47 | **1,117.12** | 1,037.60 | 199 / 546 | 43/48 |
 
-**How much context can each agent use?** The speed test used short synthetic prompts in a shared 128K pool. Actual per-client limits and performance at those lengths remain unmeasured. The separate [eight-agent history test](AGENT-LAYOUTS.md) used **130,558 input tokens each**, a 20 GiB system RAM cache and one active sequence at a time. It passed 40/40 and delivered 132.18 tok/s across four warm groups. The [later 128K concurrency test](PCIE.md) used a separate experimental build.
+**How much context can each agent use?** The speed test used short synthetic prompts in a shared 128K pool. Actual per-client limits and performance at those lengths remain unmeasured. The separate [eight-agent history test](AGENT-LAYOUTS.md) used **130,558 input tokens each**, a 20 GiB system RAM cache and one active sequence at a time. It passed 40/40 and delivered 132.18 tok/s across four warm groups. The later [128K concurrency test](LANE134.md) uses Lane134 and a larger shared pool.
 
 Four active clients led on edits at **1,348.81 tok/s**. Eight led across the mixed workload, with two checks lost and two gained versus solo. Passing tok/s counts only tokens from passing answers and includes all measured time. The checks cover format and structure. They cannot establish equivalent quality.
 
@@ -146,7 +150,7 @@ DFlash2 proposes a tree of next tokens. We score early branches using two tiny l
 
 Each row comes from its own comparison. The four Tune28+ launches in the Seppia panel averaged **651.41 tok/s on Python**. Our public build peaked at **349.30 tok/s on one chat**, with two of 60 chats at or above 300. Sustained 300 in conversation remains open. The 500 in the repo name is our longer-term goal.
 
-## Try it
+## Try the earlier 250 W single-stream build
 
 Tested on native Linux, CUDA 13.5, Ryzen 9 9950X, 64 GB RAM. You need a CUDA C++20 toolchain, CMake 3.28+, Ninja, Python 3.11+ with NumPy and about 50 GB free for inputs and builds. [Setup and troubleshooting](REPRODUCE.md) covers prerequisites, lighter settings and how to compare against both baselines.
 

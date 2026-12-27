@@ -1,5 +1,7 @@
 # What changed in Seppia
 
+For the **275 W Lane134 experiments**, use the [build and replay guide](LANE134.md) and [nine-profile scorecard](SCORECARD.md).
+
 [Seppia, copyright © 2026 ScrapeGraphAI Inc. (Sfumato AI)](patches/LICENSE) is under Business Source License 1.1. The Seppia patches are modifications to that licensed work. Review the included terms and production use conditions. The upstream model files are distributed separately by their respective publishers.
 
 The [build script](tools/build.sh) verifies and unpacks the same [source archive](https://github.com/zengjiajun0623/seppia/tree/f49050c08155100b75aa36db20d98ace8dd0c985) for each profile. The patches are cumulative in numeric order, with the exclusions below.

@@ -1,5 +1,7 @@
 # Run the same experiment
 
+For the **275 W Lane134 experiments**, use the [build and replay guide](LANE134.md) and [nine-profile scorecard](SCORECARD.md).
+
 For the **310 W concurrent benchmark**, use [the separate Seppia v0.8.5 release and swarm recipe](SWARM.md).
 
 This recipe targets **one user, one stream and one NVIDIA GPU**. It builds Seppia from source. There is no Python framework in the inference loop. Python handles setup, local requests and measurement.

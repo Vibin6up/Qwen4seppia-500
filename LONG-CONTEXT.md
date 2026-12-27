@@ -1,5 +1,7 @@
 # Active agents on a 275 W RTX 3090
 
+For the **275 W Lane134 experiments**, use the [build and replay guide](LANE134.md) and [nine-profile scorecard](SCORECARD.md).
+
 December 27, 2026 · ASUS Turbo RTX 3090 24 GiB · PCIe 4.0 ×16 · Ryzen 9 9950X · DDR5
 
 We measured the time to work with an existing conversation and the cost of reading it for the first time. Each active client used a separate synthetic audit log. The four- and eight-agent measurements include simultaneous generation by every worker on each warm request. The initial histories loaded in staggered order.
@@ -60,7 +62,7 @@ We built on [Sfumato AI’s Seppia v0.8.5](https://github.com/sfumato-ai/seppia/
 
 - Qwen4-35B-A3B UD-IQ4_XS with hybrid DFlash2, seven draft positions, multi-slot speculation, CUDA graphs off, vision off, INT8 KV, dense and drafter settings, host embeddings and 2,048-token prefill chunks. All model experts fit in VRAM.
 - The original pool holds 1,048,576 logical positions. It uses 139,264 resident positions, a host RAM mirror and no disk KV. The solo measurements used one active client on the same four-slot server configuration as FOUR145. CACHE134 used eight slots. One device checkpoint was reserved with one host endpoint per slot.
-- The experimental build restores target and draft state, verifies up to 16 rows on the restored path and prefetches pages using the first verification row. Executable SHA-256 `94f831e392cc8250e0c22ec33d07cccf86f84d7da29a2fd30532d77c7c3474fc`. The public [launchers](SWARM.md) cover different builds. The input generator below reproduces the synthetic inputs. The experimental engine is outside this release.
+- The experimental build restores target and draft state, verifies up to 16 rows on the restored path and prefetches pages using the first verification row. Executable SHA-256 `94f831e392cc8250e0c22ec33d07cccf86f84d7da29a2fd30532d77c7c3474fc`. Use the [Lane134 launcher](tools/lane134.py) with the [source patch](patches/lane134.patch) for these measurements. The [310 W launchers](SWARM.md) cover different builds.
 
 ## What fits in RAM?
 

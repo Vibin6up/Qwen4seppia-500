@@ -1,0 +1,1043 @@
+diff --git a/include/seppia/draft.h b/include/seppia/draft.h
+index 7d667fb..51d02cc 100644
+--- a/include/seppia/draft.h
++++ b/include/seppia/draft.h
+@@ -302,6 +302,9 @@ class Drafter {
+     virtual void init_slots(int /*neural_slots*/, int /*suffix_slots*/, Stream /*stream*/) {}
+     virtual void warm_slots(std::span<const int> /*slot_counts*/, int /*verify_row_cap*/,
+                             Stream /*stream*/, std::size_t /*vram_floor_bytes*/ = 0) {}
++    // Optional per-checkpoint neural state. An unsupported implementation must
++    // never authorize neural proposals on an incomplete restored prefix.
++    virtual bool transfer_ring(int32_t, int, int, bool, Stream) { return false; }
+     virtual void reset_slot(int32_t /*slot_id*/, Stream /*stream*/) {}
+     virtual void retain_slot_prefix(int32_t /*slot_id*/, int /*prefix_tokens*/, Stream /*stream*/) {}
+     virtual void observe_slot(int32_t /*slot_id*/, int /*start_pos*/,
+diff --git a/src/engine/loop.cpp b/src/engine/loop.cpp
+index 606ffd3..7456500 100644
+--- a/src/engine/loop.cpp
++++ b/src/engine/loop.cpp
+@@ -12,6 +12,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <bit>
++#include <cstdio>
+ #include <cstring>
+ #include <future>
+ #include <limits>
+@@ -65,7 +66,7 @@ KvPoolConfig make_pool_config(const models::BatchSpec& spec, kv::Format kv_fmt,
+     cfg.reserved_max_pages = std::max(1, spec.max_kv_pages);
+     cfg.mapped_pages = std::clamp(spec.mapped_kv_pages, 0, cfg.reserved_max_pages);
+     cfg.grow_step_pages = std::max(1, std::min(512, cfg.reserved_max_pages));
+-    cfg.checkpoint_slots = std::max(0, spec.checkpoint_slots);
++    cfg.checkpoint_slots = std::max(0, spec.cache_slots());
+     cfg.branch_mode = spec.branch_mode;
+     cfg.isolation = isolation;
+     cfg.kv_format = kv_fmt;
+@@ -1005,6 +1006,8 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
+     if (!req->committed_gen.empty()) {
+         full_tokens.insert(full_tokens.end(), req->committed_gen.begin(), req->committed_gen.end());
+     }
++    const auto entered = now();
++    auto restore_begin = entered, target_done = entered, suffix_begin = entered, suffix_done = entered;
+     if (try_admit_idle_slot0(req, full_tokens)) return true;
+ 
+     const int page_tokens = kv_pool_.config().page_tokens;
+@@ -1187,6 +1190,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
+     AdmitSlotGuard slot_guard{*this, slot_id, false};
+     invalidate_pending_batch_draft_slot(slot_id);
+ 
++    bool prefetched = false;
+     int start_pos = l1_reused;
+     tier::Location reuse_location = tier::Location::host_ram;
+     if (source) {
+@@ -1251,8 +1255,37 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
+         }
+     } else if (match.checkpoint_slot >= 0) {
+         fence_park_slot(models::SlotRef{slot_id, models::SlotKind::active});
++        // This experimental profile uses hybrid DFlash2. Replaying IDs
++        // with null taps only reconstructs the CPU suffix index. Join
++        // before any further use of the drafter or move of full_tokens.
++        std::future<std::pair<std::chrono::steady_clock::time_point,
++                              std::chrono::steady_clock::time_point>> replay;
++        if (drafter_ && batch_spec_.host_checkpoint_slots > 0 && start_pos >= 65536) {
++            drafter_->reset_slot(slot_id, runtime_.stream());
++            auto* draft = drafter_;
++            const auto prefix = std::span<const int32_t>(full_tokens.data(), start_pos);
++            replay = std::async(std::launch::async,
++                                [draft, slot_id, prefix, stream = runtime_.stream()] {
++                const auto begin = std::chrono::steady_clock::now();
++                draft->observe_slot(slot_id, 0, prefix, nullptr, stream);
++                return std::pair{begin, std::chrono::steady_clock::now()};
++            });
++        }
++        restore_begin = now();
+         runtime_.copy_slot(models::SlotRef{slot_id, models::SlotKind::active},
+                            models::SlotRef{match.checkpoint_slot, models::SlotKind::checkpoint});
++        target_done = now();
++        if (replay.valid()) {
++            const auto [from, to] = replay.get();
++            prefetched = true;
++            const auto us = [](auto duration) {
++                return static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
++                        duration).count());
++            };
++            std::fprintf(stderr, "lat concurrent id=%llu suffix_us=%lld overlap_us=%lld\n",
++                static_cast<unsigned long long>(req->id), us(to - from),
++                std::max(0LL, us(std::min(target_done, to) - std::max(restore_begin, from))));
++        }
+         if (!match.checkpoint_tail_pages.empty()) {
+             const std::vector<int32_t> slot_pids = kv_pool_.slot_pages(slot_id);
+             runtime_.copy_kv_pages(
+@@ -1269,7 +1302,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
+     sync_slot_pages(slot_id);
+     spec_gate_.bind_slot(slot_id, req->id);
+     slot_guard.spec_bound = true;
+-    if (drafter_ != nullptr) drafter_->reset_slot(slot_id, runtime_.stream());
++    if (drafter_ != nullptr && !prefetched) drafter_->reset_slot(slot_id, runtime_.stream());
+ 
+     const std::vector<int32_t> pen_hist =
+         plan::resume_penalties(req->prompt_ids, req->committed_gen, req->sampling.repeat_last_n);
+@@ -1286,10 +1319,20 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
+     ar->is_prefilling = true;
+ 
+     if (drafter_ != nullptr && start_pos > 0) {
+-        drafter_->observe_slot(
+-            slot_id, 0,
+-            std::span<const int32_t>(ar->all_tokens.data(), static_cast<std::size_t>(start_pos)),
+-            nullptr, runtime_.stream());
++        suffix_begin = now();
++        if (!prefetched) {
++            drafter_->observe_slot(
++                slot_id, 0,
++                std::span<const int32_t>(ar->all_tokens.data(), static_cast<std::size_t>(start_pos)),
++                nullptr, runtime_.stream());
++        }
++        suffix_done = now();
++        if (batch_spec_.host_checkpoint_slots > 0) {
++            SEPPIA_CHECK(!tried_restore && match.checkpoint_slot >= 0 &&
++                             drafter_->transfer_ring(slot_id, match.checkpoint_slot, start_pos,
++                                                    false, runtime_.stream()),
++                         "missing or mismatched draft ring on admission");
++        }
+         ar->suffix_synced_pos = start_pos;
+     }
+ 
+@@ -1301,6 +1344,15 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
+         req->billing_frozen = true;
+     }
+ 
++    if (start_pos >= 65536) {
++        const auto us = [&](auto t) {
++            return static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
++                t - req->submitted_at).count());
++        };
++        std::fprintf(stderr, "lat admit id=%llu slot=%d start=%d enter=%lld target=%lld post=%lld suffix=%lld ring=%lld done=%lld\n",
++                     static_cast<unsigned long long>(req->id), slot_id, start_pos, us(entered),
++                     us(restore_begin), us(target_done), us(suffix_begin), us(suffix_done), us(now()));
++    }
+     active_.push_back(std::move(ar));
+     slot_guard.release();
+     active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_relaxed);
+@@ -1341,91 +1393,7 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
+             : full_aligned;
+     bool split_is_prompt_end = false;
+     if (active_req.req->cache_prompt) {
+-        while (next_split_idx < active_req.req->checkpoint_split_count) {
+-            const int raw_split =
+-                active_req.req->checkpoint_splits[static_cast<std::size_t>(next_split_idx)];
+-            const int aligned_split = snap_split(raw_split, page_tokens);
+-            if (aligned_split < min_ckpt_tokens || aligned_split <= active_req.prefill_pos ||
+-                aligned_split <= active_req.highest_saved_split ||
+-                aligned_split >= active_req.target_prefill_tokens) {
+-                ++next_split_idx;
+-                continue;
+-            }
+-            if (aligned_split < active_req.prefill_pos + chunk) {
+-                chunk = aligned_split - active_req.prefill_pos;
+-                split_to_save = aligned_split;
+-                ++next_split_idx;
+-            } else if (aligned_split == active_req.prefill_pos + chunk) {
+-                split_to_save = aligned_split;
+-                ++next_split_idx;
+-            }
+-            break;
+-        }
+-        if (split_to_save == 0 && !active_req.req->prefill_notified &&
+-            active_req.req->max_new_tokens > 0 &&
+-            batch_spec_.branch_mode == models::BranchMode::checkpointed &&
+-            batch_spec_.checkpoint_slots >= 2) {
+-            const SpillStats spill = runtime_.spill_stats();
+-            const int align = std::max(page_tokens, kv_pool_.config().min_prefix_align_tokens);
+-            int low_stride = math::align_up(k_mid_prefill_min_stride, align);
+-            if (aligned_end >= low_stride * 2) {
+-                const int pivot = math::align_up(k_hybrid_stride_pivot, low_stride);
+-                int high_stride = math::align_up(k_hybrid_high_stride, align);
+-                if (batch_spec_.checkpoint_slots <= 2) {
+-                    while (low_stride < (1 << 20) && static_cast<int64_t>(low_stride) * 2 < aligned_end) {
+-                        low_stride <<= 1;
+-                    }
+-                    high_stride = low_stride;
+-                } else if (aligned_end > pivot && aligned_end <= pivot * 2) {
+-                    low_stride = math::align_up(k_mid_prefill_min_stride * 2, align);
+-                    high_stride = low_stride;
+-                } else if (aligned_end > k_hybrid_high_scale_threshold) {
+-                    const int max_mid = std::clamp(batch_spec_.checkpoint_slots - 1, 1, 4);
+-                    while (high_stride < (1 << 20) &&
+-                           static_cast<int64_t>(high_stride) * (max_mid + 1) < aligned_end) {
+-                        high_stride <<= 1;
+-                    }
+-                }
+-                if (spill.is_active) {
+-                    const int spill_stride =
+-                        (spill.off_gpu_expert_bytes > 0)
+-                            ? models::compute_spilled_prefill_split_tokens(
+-                                  spill.off_gpu_expert_bytes, spill.measured_pcie_gbps)
+-                            : 32768;
+-                    high_stride = std::max(high_stride, math::align_up(spill_stride, align));
+-                    low_stride = high_stride;
+-                }
+-                const bool use_low =
+-                    (low_stride == high_stride) || (active_req.prefill_pos < pivot);
+-                const int local_stride = use_low ? low_stride : high_stride;
+-                const int raw_ladder =
+-                    use_low
+-                        ? ((active_req.prefill_pos / low_stride) + 1) * low_stride
+-                        : pivot + (((active_req.prefill_pos - pivot) / high_stride) + 1) * high_stride;
+-                const int next_ladder = snap_split(raw_ladder, align);
+-                const int tail_margin = std::max(
+-                    page_tokens * 2, spill.is_active ? (local_stride / 4) * 3 : local_stride / 4);
+-                const int end_next = active_req.prefill_pos + std::min(chunk, remaining_tokens);
+-                const bool near_saved = active_req.highest_saved_split > 0 &&
+-                                        (next_ladder - active_req.highest_saved_split) <= local_stride / 4;
+-                bool near_upcoming_explicit = false;
+-                if (next_split_idx < active_req.req->checkpoint_split_count) {
+-                    const int upcoming = snap_split(
+-                        active_req.req->checkpoint_splits[static_cast<std::size_t>(next_split_idx)],
+-                        page_tokens);
+-                    if (upcoming >= next_ladder && (upcoming - next_ladder) <= local_stride / 4) {
+-                        near_upcoming_explicit = true;
+-                    }
+-                }
+-                if (next_ladder >= min_ckpt_tokens && next_ladder > active_req.prefill_pos &&
+-                    next_ladder <= aligned_end - tail_margin && next_ladder <= end_next &&
+-                    !near_saved && !near_upcoming_explicit) {
+-                    if (next_ladder < end_next) chunk = next_ladder - active_req.prefill_pos;
+-                    split_to_save = next_ladder;
+-                    split_is_intermediate = true;
+-                }
+-            }
+-        }
++        next_split_idx = active_req.req->checkpoint_split_count;
+         if (split_to_save == 0 && !active_req.req->prefill_notified &&
+             batch_spec_.branch_mode == models::BranchMode::checkpointed &&
+             batch_spec_.checkpoint_slots > 0) {
+@@ -1533,6 +1501,13 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
+             if (!ck.tail_dst_pages.empty()) {
+                 runtime_.copy_kv_pages(ck.tail_dst_pages, ck.tail_src_pages);
+             }
++            if (batch_spec_.host_checkpoint_slots > 0 && drafter_) {
++                runtime_.sync_pending_draft_prompt();
++                SEPPIA_CHECK(split.split_to_save == split.next_pos &&
++                                 drafter_->transfer_ring(active_req.slot_id, ck.checkpoint_slot,
++                                                        split.next_pos, true, runtime_.stream()),
++                             "incomplete draft ring save");
++            }
+             save.commit();
+         }
+         if (ck.checkpoint_slot >= 0) {
+@@ -1541,6 +1516,12 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
+         }
+     }
+ 
++    if (active_req.req->stats.reused_tokens >= 65536) {
++        std::fprintf(stderr, "lat finish id=%llu at=%lld final=%d\n",
++            static_cast<unsigned long long>(active_req.req->id),
++            static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
++                now() - active_req.req->submitted_at).count()), int(split.is_final));
++    }
+     if (!split.is_final) return;
+ 
+     active_req.first_logits_dev = result.last_logits_dev;
+@@ -1635,6 +1616,11 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
+     }
+     const int pre_sample_seq = active_req.seq_tokens;
+     const bool keep_going = commit_tokens(active_req, tok_arr, lp_span, reason);
++    if (active_req.req->stats.reused_tokens >= 65536) {
++        std::fprintf(stderr, "lat token id=%llu us=%lld\n",
++                     static_cast<unsigned long long>(active_req.req->id),
++                     static_cast<long long>(active_req.req->stats.ttft_s * 1e6));
++    }
+     if (keep_going && drafter_ != nullptr && active_req.seq_tokens > pre_sample_seq) {
+         if (active_req.neural_synced_pos == pre_sample_seq) {
+             active_req.neural_synced_pos = active_req.seq_tokens;
+@@ -1750,6 +1736,15 @@ void Loop::step_prefill(ActiveReq& ar) {
+         publish_live_prefill(now_ns, pre.processed_tokens, dt_s);
+     }
+ 
++    if (ar.req->stats.reused_tokens >= 65536) {
++        const auto us = [&](auto t) {
++            return static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
++                t - ar.req->submitted_at).count());
++        };
++        std::fprintf(stderr, "lat part id=%llu slot=%d count=%d begin=%lld end=%lld save=%d\n",
++                     static_cast<unsigned long long>(ar.req->id), ar.slot_id, pre.processed_tokens,
++                     us(t0), us(t1), int(split.split_to_save > 0));
++    }
+     finish_prefill_slot(ar, split, pre, true);
+ }
+ 
+@@ -1894,6 +1889,17 @@ void Loop::step_prefill_batch(std::size_t leader_idx, int decode_count) {
+     }
+ 
+     for (std::size_t i = 0; i < packed.size(); ++i) {
++        const auto& ar = *packed[i].active_req;
++        if (ar.req->stats.reused_tokens >= 65536) {
++            const auto us = [&](auto t) {
++                return static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
++                    t - ar.req->submitted_at).count());
++            };
++            std::fprintf(stderr, "lat part id=%llu slot=%d count=%d begin=%lld end=%lld save=%d\n",
++                         static_cast<unsigned long long>(ar.req->id), ar.slot_id,
++                         results[i].processed_tokens, us(t0), us(t1),
++                         int(packed[i].split.split_to_save > 0));
++        }
+         finish_prefill_slot(*packed[i].active_req, packed[i].split, results[i], false);
+     }
+ }
+diff --git a/src/engine/loop_decode.cpp b/src/engine/loop_decode.cpp
+index 02794a3..417ea82 100644
+--- a/src/engine/loop_decode.cpp
++++ b/src/engine/loop_decode.cpp
+@@ -1,5 +1,13 @@
++namespace seppia {
++inline thread_local unsigned long long cycle134=0;
++inline thread_local bool active134=false;
++}
++#include <cstdio>
++#include <cstdlib>
++#include <string_view>
+ #include "engine/loop.h"
+ 
++#include "core/check.h"
+ #include "core/checked.h"
+ #include "core/math.h"
+ #include "core/perf.h"
+@@ -1306,6 +1314,12 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
+                     std::span<const int32_t>(target->all_tokens.data(),
+                                              static_cast<std::size_t>(start_pos_tokens)),
+                     nullptr, runtime_.stream());
++                if (batch_spec_.host_checkpoint_slots > 0) {
++                    SEPPIA_CHECK(match.checkpoint_slot >= 0 &&
++                                     drafter_->transfer_ring(new_slot_id, match.checkpoint_slot,
++                                                            start_pos_tokens, false, runtime_.stream()),
++                                 "missing or mismatched draft ring on readmission");
++                }
+             }
+         }
+         const std::vector<int32_t> penalty_history =
+@@ -1504,15 +1518,36 @@ void Loop::step_batched_decode() {
+     const int page_tokens = kv_pool_.config().page_tokens;
+     const draft::SlotCaps slot_caps = drafter_ ? drafter_->slot_caps() : draft::SlotCaps{};
+     const int drafter_max_tokens = drafter_ ? drafter_->max_tokens() : 0;
++    const bool restored_batch = std::any_of(
++        decode_indices.begin(), decode_indices.end(), [&](std::size_t i) {
++            return active_[i]->req->stats.reused_tokens >= 65536;
++        });
++    // Measured profile requires >= 8,704 resident pages. 16 rows * (512
++    // sparse selections + 2 tail pages) <= 8,224 even without overlap.
++    const bool bounded_restore = restored_batch && batch_spec_.host_checkpoint_slots > 0;
++    int row_limit = models::k_max_spec_verify_rows;
++    if (bounded_restore) {
++        const auto pool = runtime_.kv_resident_stats();
++        SEPPIA_CHECK(pool.is_active && pool.resident_pages >= 8704 && page_tokens == 16,
++                     "restored window requires calibrated INT8 page layout");
++        row_limit = std::min(16, pool.resident_pages / 514);
++        SEPPIA_CHECK(row_limit >= active_decode_count, "insufficient resident rows");
++    }
+     const int max_verify_rows = models::floor_verify_bucket_rows(
+-        std::min(batch_spec_.max_spec_verify_rows, models::k_max_spec_verify_rows));
++        std::min(batch_spec_.max_spec_verify_rows, row_limit));
+     const int eff_verify_cap = draft::effective_verify_row_cap(
+         active_decode_count, max_verify_rows, batch_spec_.has_offloaded_experts);
+     const int max_neural_slots =
+         std::min(batch_spec_.max_neural_spec_slots, slot_caps.max_neural_slots);
+     const int max_suffix_slots =
+         std::min(batch_spec_.max_suffix_spec_slots, slot_caps.max_suffix_slots);
+-    const bool allow_spec = cfg_.use_multi_slot_spec && drafter_ != nullptr &&
++    static const std::string_view mode = [] {
++        const char* tag = std::getenv("COMBINE_RESTORE");
++        return std::string_view(tag ? tag : "");
++    }();
++    const bool warm_graph = mode == "graphs" || mode == "both";
++    const bool warm_spec = mode == "spec" || mode == "both";
++    const bool allow_spec = (!restored_batch || warm_spec) && cfg_.use_multi_slot_spec && drafter_ != nullptr &&
+                             drafter_max_tokens > 0 && eff_verify_cap > active_decode_count &&
+                             !(active_decode_count >= 2 &&
+                               batch_draft_policy_.is_batch_spec_paused());
+@@ -1995,6 +2030,48 @@ void Loop::step_batched_decode() {
+                                                    batch_spec_.max_slots, nullptr);
+         }
+ 
++        if (window_plan.use_spec && bounded_restore) {
++            auto& depths = window_plan.chosen_drafts;
++            std::array<float, models::k_max_active_slots> score{};
++            score.fill(1.0f);
++            const auto original = depths;
++            depths.fill(0);
++            int used = active_decode_count;
++            int lead = 0;
++            for (auto i : decode_indices)
++                lead = std::max(lead, static_cast<int>(active_[i]->req->committed_gen.size()));
++            while (used < eff_verify_cap) {
++                float best = 0.0f;
++                int pick = -1;
++                for (int i = 0; i < active_decode_count; ++i) {
++                    const auto& x = candidates[i];
++                    const int k = depths[i];
++                    if (k >= std::min(x.proposed_count, x.max_allowed_drafts) ||
++                        x.step_probs == nullptr) continue;
++                    const auto& ar = *active_[decode_indices[i]];
++                    const float confidence = std::clamp(x.step_probs[k], 0.0f, 1.0f);
++                    const float gain = score[i] * (confidence + ar.slot_accept_rate()) * 0.5f;
++                    const int behind = lead - static_cast<int>(ar.req->committed_gen.size());
++                    if (used >= window_plan.total_rows && gain < 0.65f) continue;
++                    const float priority = gain +
++                        static_cast<float>(std::min(3, behind) - k) * 0.60f;
++                    if (priority > best) { best = priority; pick = i; }
++                }
++                if (pick < 0) break;
++                ++depths[pick];
++                ++used;
++                const float next = std::clamp(candidates[pick].step_probs[depths[pick]-1], 0.0f, 1.0f);
++                score[pick] *= 0.5f * (next + active_[decode_indices[pick]]->slot_accept_rate());
++            }
++            if (used < window_plan.total_rows) {
++                depths = original;
++            } else {
++                window_plan.total_rows = used;
++                window_plan.verify_bucket_rows = models::pick_verify_bucket_rows(std::max(used, bucket_slots));
++            }
++            std::fprintf(stderr, "lane budget slots=%d used=%d changed=%d\n",
++                         active_decode_count, window_plan.total_rows, int(original != depths));
++        }
+         if (window_plan.use_spec) {
+             draft_tokens_flat.reserve(static_cast<std::size_t>(
+                 std::max(0, window_plan.total_rows - active_decode_count)));
+@@ -2115,6 +2192,14 @@ void Loop::step_batched_decode() {
+                              (any_neural_eligible || wants_reanchor);
+ 
+     const auto step_t0 = now();
++    if (restored_batch) {
++        SEPPIA_CHECK(!bounded_restore || row_cursor <= max_verify_rows,
++                     "restored batch exceeds resident verification budget");
++        std::fprintf(stderr, "restored decode active=%d rows=%d spec=%d graph=%d tree=%d\n",
++                     active_decode_count, row_cursor, int(allow_spec), int(warm_graph), int(used_batch_tree));
++    }
++    ++cycle134;
++    active134=bounded_restore && !warm_graph;
+     const models::BatchResult batch_result = runtime_.step_batch(models::BatchRequest{
+         .bucket_slots = bucket_slots,
+         .verify_bucket_rows = verify_bucket_rows,
+@@ -2129,8 +2214,9 @@ void Loop::step_batched_decode() {
+         .bitmasks_host = any_bitmask ? bitmasks_host_ptr : nullptr,
+         .bitmask_stride_words = any_bitmask ? bitmask_stride_words : 0,
+         .record_taps = record_taps,
+-        .allow_graph = true,
++        .allow_graph = !restored_batch || warm_graph,
+     });
++    active134=false;
+     const auto step_t1 = now();
+     double gate_step_ms = 0.0;
+     if (!batch_result.was_graph_capture) {
+diff --git a/src/kernels/attn/kv_resident.cu b/src/kernels/attn/kv_resident.cu
+index 49ee62a..86f1842 100644
+--- a/src/kernels/attn/kv_resident.cu
++++ b/src/kernels/attn/kv_resident.cu
+@@ -311,7 +311,8 @@ kv_resident_copy_kernel(const uint32_t* __restrict__ miss_count,
+                         const int32_t* __restrict__ miss_hpids,
+                         const int32_t* __restrict__ miss_vslots,
+                         const uint64_t* __restrict__ d_chunks, int slab_pages,
+-                        FlatRuns<NRuns> runs, uint32_t zero_opaque) {
++                        FlatRuns<NRuns> runs, const uint32_t* lookup, int pages,
++                        unsigned long long* counters, uint32_t zero_opaque) {
+     pdl_wait_fenced(zero_opaque);
+ 
+     const uint32_t n_misses = pdl_load_gpu_relaxed_u32(miss_count);
+@@ -325,6 +326,12 @@ kv_resident_copy_kernel(const uint32_t* __restrict__ miss_count,
+         const int32_t hpid = pdl_load_gpu_relaxed_i32(miss_hpids + m);
+         const int32_t vslot = pdl_load_gpu_relaxed_i32(miss_vslots + m);
+         if (hpid < 0 || vslot < 0) continue;
++        const unsigned pos=lookup && hpid<pages ? lookup[hpid] : 0;
++        const uint8_t* early=nullptr;
++        if(pos>0 && pos<=128){
++            early=reinterpret_cast<const uint8_t*>(lookup+pages+256)+(pos-1)*20480;
++            if(tid==0) atomicAdd(counters+1,1ull);
++        }
+ 
+         const int slab_idx = hpid / slab_pages;
+         const int page_in_slab = hpid - slab_idx * slab_pages;
+@@ -341,7 +348,10 @@ kv_resident_copy_kernel(const uint32_t* __restrict__ miss_count,
+             auto* const dst =
+                 static_cast<uint8_t*>(run.vram_base) +
+                 static_cast<std::size_t>(vslot) * run.vram_page_stride_bytes;
+-            copy_plane_bytes<true, Block>(dst, src, run.copy_bytes, tid);
++            if(early){
++                copy_plane_bytes<false, Block>(dst,early,run.copy_bytes,tid);
++                early+=run.copy_bytes;
++            }else copy_plane_bytes<true, Block>(dst,src,run.copy_bytes,tid);
+         }
+     }
+     pdl_launch_dependents();
+@@ -583,13 +593,16 @@ void validate_map(const KvResidentMap& map, const char* caller) {
+ 
+ template <int NRuns>
+ void launch_copy_n(const KvResidentCopy& args, int grid_ctas, cudaStream_t cu_stream,
+-                   bool use_pdl) {
++                   bool use_pdl, bool use) {
+     FlatRuns<NRuns> flat{};
+     for (int i = 0; i < NRuns; ++i) flat.run[i] = args.runs[i];
+     CUDA_CHECK(pdl_launch(kv_resident_copy_kernel<NRuns, k_copy_block>,
+                           dim3(static_cast<unsigned>(grid_ctas)), dim3(k_copy_block), 0, cu_stream,
+                           use_pdl, args.map.miss_count, args.map.miss_hpids, args.map.miss_vslots,
+-                          args.d_chunks, args.slab_pages, flat, 0u));
++                          args.d_chunks, args.slab_pages, flat,
++                          use ? args.map.used_bits+(args.map.resident_pages+31)/32 : static_cast<uint32_t*>(nullptr),
++                          args.map.reserved_max_pages,
++                          reinterpret_cast<unsigned long long*>(args.map.hit_count+3),0u));
+ }
+ 
+ template <int NRuns>
+@@ -621,6 +634,7 @@ void kv_resident_reset(const KvResidentMap& map, Stream stream) {
+                                static_cast<std::size_t>(map.resident_pages) * sizeof(uint32_t),
+                                cu_stream));
+     CUDA_CHECK(cudaMemsetAsync(map.clock_hand, 0, sizeof(uint32_t), cu_stream));
++    CUDA_CHECK(cudaMemsetAsync(map.hit_count+3,0,3*sizeof(uint64_t),cu_stream));
+     CUDA_CHECK(cudaMemsetAsync(map.step_epoch, 0, sizeof(uint32_t), cu_stream));
+     CUDA_CHECK(cudaMemsetAsync(map.miss_count, 0, sizeof(uint32_t), cu_stream));
+     CUDA_CHECK(cudaMemsetAsync(map.overflow_flag, 0, sizeof(uint32_t), cu_stream));
+@@ -664,7 +678,64 @@ void kv_resident_resolve(const KvResidentResolve& args, Stream stream) {
+                           cu_stream, pdl_device_enabled(), args, blocks_per_page, 0u));
+ }
+ 
++__global__ void choose134(KvResidentMap map,const SlotInput* slots,const int32_t* tables,
++                         int stride,const int32_t* sel,int top,int ratio,uint32_t* lookup){
++    const SlotInput s=slots[blockIdx.x];
++    if(s.slot_id<0 || s.slot_id>=8 || s.seq_tokens<65536) return;
++    const int delta=0;
++    const int32_t* row=sel+int64_t(s.offset_rows+delta)*top;
++    const int32_t* bt=tables+int64_t(s.slot_id)*stride;
++    __shared__ unsigned count;
++    if(threadIdx.x==0) count=0;
++    __syncthreads();
++    for(int j=threadIdx.x;j<top;j+=blockDim.x){
++        const int blk=row[j];
++        if(blk<0) continue;
++        const int lp=blk/ratio;
++        // Never stage partial, newly written, or speculative pages.
++        if(lp>=stride || lp>=s.seq_tokens/16-8) continue;
++        const int h=bt[lp];
++        if(h<0 || h>=map.reserved_max_pages || map.page_table[h]!=k_kv_resident_absent)continue;
++        if(atomicCAS(lookup+h,0u,0xffffffffu)!=0u)continue;
++        const unsigned rank=atomicAdd(&count,1u);
++        if(rank>=16) continue;
++        const unsigned dst=blockIdx.x*16+rank;
++        lookup[map.reserved_max_pages+dst]=unsigned(h+1);
++        atomicExch(lookup+h,dst+1);
++        auto* stats=reinterpret_cast<unsigned long long*>(map.hit_count+3);
++        atomicAdd(stats,1ull);
++        if(delta>0)atomicAdd(stats+2,1ull);
++    }
++}
++__global__ void stage134(KvResidentCopy cp,uint32_t* lookup){
++    const int pages=cp.map.reserved_max_pages;
++    const int h=int(lookup[pages+blockIdx.x])-1;
++    if(h<0 || h>=pages) return;
++    auto* dst=reinterpret_cast<uint8_t*>(lookup+pages+256)+blockIdx.x*20480;
++    const auto* slab=reinterpret_cast<const uint8_t*>(cp.d_chunks[h/cp.slab_pages]);
++    if(!slab) {if(threadIdx.x==0)lookup[h]=0;return;}
++    for(int r=0;r<cp.num_runs;r++){
++        const auto& run=cp.runs[r];
++        const auto* src=slab+run.host_slab_offset_bytes+(h%cp.slab_pages)*run.host_page_stride_bytes;
++        copy_plane_bytes<true,256>(dst,src,run.copy_bytes,threadIdx.x);
++        dst+=run.copy_bytes;
++    }
++}
++void preview134(const KvResidentCopy& cp,const SlotInput* slots,int n,const int32_t* bt,
++                int stride,const int32_t* sel,int top,int ratio,Stream stream){
++    auto cs=static_cast<cudaStream_t>(stream);
++    auto* meta=cp.map.used_bits+(cp.map.resident_pages+31)/32;
++    if(slots){
++        CUDA_CHECK(cudaMemsetAsync(meta,0,(cp.map.reserved_max_pages+256)*sizeof(uint32_t),cs));
++        choose134<<<n,128,0,cs>>>(cp.map,slots,bt,stride,sel,top,ratio,meta);
++    }else stage134<<<128,256,0,cs>>>(cp,meta);
++    CUDA_CHECK(cudaGetLastError());
++}
++void consume134(const KvResidentCopy& args,Stream stream,bool use);
+ void kv_resident_copy(const KvResidentCopy& args, Stream stream) {
++    consume134(args,stream,false);
++}
++void consume134(const KvResidentCopy& args,Stream stream,bool use) {
+     validate_map(args.map, "attn::kv_resident_copy: invalid map");
+     SEPPIA_CHECK(args.d_chunks != nullptr && args.slab_pages > 0,
+                  "attn::kv_resident_copy: invalid host slab table");
+@@ -676,9 +747,9 @@ void kv_resident_copy(const KvResidentCopy& args, Stream stream) {
+     auto cu_stream = static_cast<cudaStream_t>(stream);
+     const bool use_pdl = pdl_device_enabled();
+     switch (args.num_runs) {
+-        case 1: launch_copy_n<1>(args, grid_ctas, cu_stream, use_pdl); return;
+-        case 2: launch_copy_n<2>(args, grid_ctas, cu_stream, use_pdl); return;
+-        case 3: launch_copy_n<3>(args, grid_ctas, cu_stream, use_pdl); return;
++        case 1: launch_copy_n<1>(args, grid_ctas, cu_stream, use_pdl,use); return;
++        case 2: launch_copy_n<2>(args, grid_ctas, cu_stream, use_pdl,use); return;
++        case 3: launch_copy_n<3>(args, grid_ctas, cu_stream, use_pdl,use); return;
+     }
+     SEPPIA_UNREACHABLE();
+ }
+diff --git a/src/models/common/batch.h b/src/models/common/batch.h
+index c897b8b..57a611a 100644
+--- a/src/models/common/batch.h
++++ b/src/models/common/batch.h
+@@ -102,6 +102,11 @@ struct BatchSpec {
+     bool has_offloaded_experts = false;
+     bool supports_device_drafts = false;
+     bool supports_batch_trees = false;
++    int host_checkpoint_slots = 0;
++
++    constexpr int cache_slots() const noexcept {
++        return host_checkpoint_slots > 0 ? host_checkpoint_slots : checkpoint_slots;
++    }
+ 
+     constexpr bool supports_batching() const noexcept { return max_slots > 1; }
+     constexpr bool supports_packed_prefill() const noexcept {
+diff --git a/src/models/common/dflash2/slots.cpp b/src/models/common/dflash2/slots.cpp
+index f50a99f..ad6e63f 100644
+--- a/src/models/common/dflash2/slots.cpp
++++ b/src/models/common/dflash2/slots.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cstdio>
+ #include <cstring>
+ 
+ namespace seppia::dflash2 {
+@@ -281,6 +282,32 @@ void DFlash2::prepare_commit_buckets(int verify_row_cap, Stream stream) {
+     }
+ }
+ 
++bool DFlash2::transfer_ring(int32_t slot, int id, int pos, bool save, Stream stream) {
++    if (slot < 0 || slot >= slot_count_ || id < 0 || id >= 8 || pos <= 0 ||
++        kv_ring_bytes_ == 0 || kv_ring_bytes_ > (256u << 20)) return false;
++    auto& snapshot = ring_snapshots_[static_cast<std::size_t>(id)];
++    auto* device = slot_ring_base(slot);
++    if (!device) return false;
++    if (batch_pending_slots_ > 0 && batch_draft_done_) batch_draft_done_.wait(stream);
++    if (save) {
++        snapshot.pos = -1;
++        snapshot.data.resize(kv_ring_bytes_);
++        CUDA_CHECK(cudaMemcpyAsync(snapshot.data.data(), device, kv_ring_bytes_,
++                                   cudaMemcpyDeviceToHost, stream));
++        cuda::sync_download(stream);
++        snapshot.pos = pos;
++    } else {
++        if (snapshot.pos != pos || snapshot.data.size() != kv_ring_bytes_) return false;
++        CUDA_CHECK(cudaMemcpyAsync(device, snapshot.data.data(), kv_ring_bytes_,
++                                   cudaMemcpyHostToDevice, stream));
++        cuda::sync_download(stream);
++        retain_slot_prefix(slot, pos, stream);
++    }
++    std::fprintf(stderr, "ring %s id=%d slot=%d pos=%d bytes=%zu\n",
++                 save ? "store" : "load", id, slot, pos, kv_ring_bytes_);
++    return true;
++}
++
+ void DFlash2::reset_slot(int32_t slot_id, Stream stream) {
+     last_stream_ = stream;
+     preprojected_taps_dev_ = nullptr;
+diff --git a/src/models/common/dflash2.h b/src/models/common/dflash2.h
+index c957ba8..e159586 100644
+--- a/src/models/common/dflash2.h
++++ b/src/models/common/dflash2.h
+@@ -243,6 +243,7 @@ class DFlash2 final : public draft::Drafter {
+     void init_slots(int neural_slots, int suffix_slots, Stream stream) override;
+     void warm_slots(std::span<const int> slot_counts, int verify_row_cap, Stream stream,
+                     std::size_t vram_floor_bytes = 0) override;
++    bool transfer_ring(int32_t slot, int id, int pos, bool save, Stream stream) override;
+     void reset_slot(int32_t slot_id, Stream stream) override;
+     void retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) override;
+     void observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
+@@ -333,6 +334,11 @@ class DFlash2 final : public draft::Drafter {
+     weights::Dense succ_codebook_{};
+     std::vector<LayerWeights> layers_;
+ 
++    struct RingSnapshot {
++        int pos = -1;
++        std::vector<std::byte> data;
++    };
++    std::array<RingSnapshot, 8> ring_snapshots_;
+     std::byte* kv_ring_base_ = nullptr;
+     std::size_t kv_ring_bytes_ = 0;
+     std::byte* checkpoint_buf_ = nullptr;
+diff --git a/src/models/common/kv_resident.cpp b/src/models/common/kv_resident.cpp
+index 12e1922..1eae669 100644
+--- a/src/models/common/kv_resident.cpp
++++ b/src/models/common/kv_resident.cpp
+@@ -1,3 +1,8 @@
++namespace seppia {
++inline thread_local unsigned long long cycle134=0;
++inline thread_local bool active134=false;
++}
++#include <cstdio>
+ #include "models/common/kv_resident.h"
+ 
+ #include "core/bump.h"
+@@ -15,6 +20,10 @@
+ #include <stdexcept>
+ #include <utility>
+ 
++namespace seppia::kernels::attn {
++void preview134(const KvResidentCopy&, const SlotInput*, int, const int32_t*, int, const int32_t*, int, int, Stream);
++void consume134(const KvResidentCopy&, Stream, bool);
++}
+ namespace seppia::model {
+ 
+ namespace {
+@@ -189,12 +198,13 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
+         lo.page_table = bump_off(mb, static_cast<std::size_t>(cfg.max_pages) * sizeof(int32_t));
+         lo.slot_to_hpid =
+             bump_off(mb, static_cast<std::size_t>(cfg.resident_pages) * sizeof(int32_t));
+-        lo.used_bits = bump_off(mb, used_words * sizeof(uint32_t));
++        // Reverse index, 256 metadata words and 128 private 20 KiB page buffers.
++        lo.used_bits = bump_off(mb, (used_words+cfg.max_pages+256)*sizeof(uint32_t)+128*20480);
+         lo.slot_pin_epoch =
+             bump_off(mb, static_cast<std::size_t>(cfg.resident_pages) * sizeof(uint32_t));
+         lo.miss_hpids = bump_off(mb, static_cast<std::size_t>(max_misses) * sizeof(int32_t));
+         lo.miss_vslots = bump_off(mb, static_cast<std::size_t>(max_misses) * sizeof(int32_t));
+-        lo.counters = bump_off(mb, k_align_bytes);
++        lo.counters = bump_off(mb, k_align_bytes+32);
+     }
+     const std::size_t d_chunks_off =
+         bump_off(mb, static_cast<std::size_t>(layout.max_slabs) * sizeof(uint64_t));
+@@ -281,7 +291,7 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
+     slot_stage_ =
+         pin_required(static_cast<std::size_t>(k_solo_slot_ring) * sizeof(kernels::SlotInput));
+     stats_stage_ =
+-        pin_required(static_cast<std::size_t>(cfg.num_layers) * 3u * sizeof(uint64_t));
++        pin_required(static_cast<std::size_t>(cfg.num_layers) * 6u * sizeof(uint64_t));
+     plan_stage_ = pin_required(plan_words * sizeof(int32_t));
+     copy_stream_ = cuda::OwnedStream::create();
+     stage_ready_ev_[0] = cuda::Event::create();
+@@ -454,7 +464,36 @@ void KvResident::resolve_and_copy(int layer, const kernels::SlotInput* slots_dev
+         .slab_pages = mirror_.slab_pages(),
+     };
+     build_copy_runs(mirror_.layer_layout(layer), vram_k, vram_v, vram_aux, cp);
+-    kernels::attn::kv_resident_copy(cp, compute_stream);
++    static thread_local auto fork134=cuda::Event::create();
++    static thread_local auto join134=cuda::Event::create();
++    static thread_local unsigned long long prev134=0;
++    static thread_local int expected134=-1;
++    static thread_local const void* tag134=nullptr;
++    const bool use=active134 && prev134==cycle134 && expected134==layer && tag134==m.used_bits;
++    if(expected134>=0) join134.wait(compute_stream);
++    expected134=-1;
++    kernels::attn::consume134(cp,compute_stream,use);
++    if(active134 && bucket_slots>0 && bucket_slots<=8 && selected_blocks && top_blocks>0 &&
++       read_only_verify && layer+1<num_layers() && sparse_block_tokens_>0 && 16%sparse_block_tokens_==0) {
++        auto next=cp;
++        next.map=map(layer+1);
++        build_copy_runs(mirror_.layer_layout(layer+1),vram_k,vram_v,vram_aux,next);
++        std::size_t sum134=0;
++        for(int i=0;i<next.num_runs;++i) sum134+=next.runs[i].copy_bytes;
++        SEPPIA_CHECK(sum134>0 && sum134<=20480 && next.num_runs==cp.num_runs,
++                     "preview134 unexpected page layout");
++        for(int i=0;i<next.num_runs;++i)
++            SEPPIA_CHECK(cp.runs[i].copy_bytes==next.runs[i].copy_bytes,"preview134 unequal planes");
++        // The selector scratch will be reused on compute. Only the independent staging
++        // copy runs on the side stream, after the compact candidate table is complete.
++        kernels::attn::preview134(next,slots_dev,bucket_slots,block_tables,max_pages_per_slot,
++                                    selected_blocks,top_blocks,16/sparse_block_tokens_,compute_stream);
++        fork134.record(compute_stream);
++        fork134.wait(copy_stream_.get());
++        kernels::attn::preview134(next,nullptr,0,nullptr,0,nullptr,0,0,copy_stream_.get());
++        join134.record(copy_stream_.get());
++        expected134=layer+1;prev134=cycle134;tag134=next.map.used_bits;
++    }
+ }
+ 
+ void KvResident::resolve_and_copy_solo(int layer, int pos0, int tokens, const int32_t* block_table,
+@@ -967,13 +1006,16 @@ void KvResident::poll_stats(Stream compute_stream) noexcept {
+         }
+         uint64_t hits = 0;
+         uint64_t misses = 0;
+-        uint64_t overflows = 0;
++        uint64_t overflows = 0,preview=0,consumed=0,drafted=0;
+         for (int f = 0; f < nl; ++f) {
+-            const std::size_t base = static_cast<std::size_t>(f) * 3u;
++            const std::size_t base = static_cast<std::size_t>(f) * 6u;
+             hits += host_buf[base];
+             misses += host_buf[base + 1u];
+             overflows += host_buf[base + 2u];
++            preview+=host_buf[base+3u];consumed+=host_buf[base+4u];drafted+=host_buf[base+5u];
+         }
++        if(preview) std::fprintf(stderr,"preview134 %llu %llu %llu\n",
++            (unsigned long long)preview,(unsigned long long)consumed,(unsigned long long)drafted);
+         cached_hits_.store(hits, std::memory_order_relaxed);
+         cached_misses_.store(misses, std::memory_order_relaxed);
+         if (overflows > last_overflows_) {
+@@ -988,8 +1030,8 @@ void KvResident::poll_stats(Stream compute_stream) noexcept {
+     }
+     for (int f = 0; f < nl; ++f) {
+         const auto& m = maps_[static_cast<std::size_t>(f)];
+-        if (cudaMemcpyAsync(host_buf + static_cast<std::size_t>(f) * 3u, m.hit_count,
+-                            3u * sizeof(uint64_t), cudaMemcpyDeviceToHost,
++        if (cudaMemcpyAsync(host_buf + static_cast<std::size_t>(f) * 6u, m.hit_count,
++                            6u * sizeof(uint64_t), cudaMemcpyDeviceToHost,
+                             compute_stream) != cudaSuccess) {
+             (void)cudaGetLastError();
+             return;
+diff --git a/src/models/common/spec/suffix_hybrid.h b/src/models/common/spec/suffix_hybrid.h
+index 59081ef..8bff33c 100644
+--- a/src/models/common/spec/suffix_hybrid.h
++++ b/src/models/common/spec/suffix_hybrid.h
+@@ -135,6 +135,10 @@ class SuffixHybridMixin : public Base {
+         inner_.warm_slots(slot_counts, verify_row_cap, stream, vram_floor_bytes);
+     }
+ 
++    bool transfer_ring(int32_t slot, int id, int pos, bool save, Stream stream) override {
++        return inner_.transfer_ring(slot, id, pos, save, stream);
++    }
++
+     void reset_slot(int32_t slot_id, Stream stream) override {
+         inner_.reset_slot(slot_id, stream);
+         if (slot_id == 0) aimd_.reset();
+diff --git a/src/models/qwen4/batch.cpp b/src/models/qwen4/batch.cpp
+index 7544937..255cfd1 100644
+--- a/src/models/qwen4/batch.cpp
++++ b/src/models/qwen4/batch.cpp
+@@ -1,4 +1,5 @@
+ #include "models/qwen4/internal.h"
++#include <cstdio>
+ 
+ #include "core/check.h"
+ #include "core/cuda_check.h"
+@@ -306,6 +307,8 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
+                      capture_slots >= 1 && exec_rows <= state_->batch_logits_rows,
+                  "qwen4::step_batch: bucket dimensions out of range");
+ 
++    SEPPIA_CHECK(!state_->kv_resident.is_active() || !req.has_batch_trees(),
++                 "resident KV requires linear verification");
+     const bool use_batch_tree = req.has_batch_trees() && batch_spec().supports_batch_trees &&
+                                 state_->dev_batch_slot_trees != nullptr &&
+                                 capture_slots <= kernels::k_max_batch_tree_slots;
+@@ -602,6 +605,12 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
+     }
+ 
+     const model::GraphCaptureResult replay = run_step_graph(key, allow_graph, &effective_req);
++    if (max_kv_tokens >= 65536) {
++        std::fprintf(stderr, "trace slots=%d rows=%d verify=%d replay=%s\n",
++                     req.active_slots, req.total_rows, int(effective_req.is_spec_verify()),
++                     replay.status == model::GraphReplay::hit ? "hit" :
++                     replay.status == model::GraphReplay::captured ? "capture" : "direct");
++    }
+     if (state_->has_ple && !use_uva_ple) {
+         state_->ple_consumed_event[0].record(stream);
+         state_->ple_dev_in_use[0] = true;
+diff --git a/src/models/qwen4/forward.cpp b/src/models/qwen4/forward.cpp
+index 4eae5a2..c82b333 100644
+--- a/src/models/qwen4/forward.cpp
++++ b/src/models/qwen4/forward.cpp
+@@ -1,3 +1,4 @@
++#include <cstdio>
+ #include "models/common/head_policy.h"
+ #include "models/qwen4/internal.h"
+ 
+@@ -1002,7 +1003,7 @@ void qsa_run_prefill_slices(nn::Ctx& c, State& st, const LayerWeights& lw,
+         };
+         if (st.kv_resident.is_active() && use_paged && pos_dev == nullptr) {
+             st.kv_resident.run_prefill(full_idx, pf, st.kv_k[full_idx], st.kv_v[full_idx],
+-                                       st.kv_aux[full_idx], c, tokens > k_max_step_rows);
++                                       st.kv_aux[full_idx], c, !is_packed && tokens > k_max_step_rows);
+         } else {
+             kernels::attn::gqa_prefill(pf, c.stream);
+         }
+@@ -3972,7 +3973,8 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
+     const bool use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
+     const int short_bucket_rows =
+         static_cast<int>(pick_step_row_bucket(total, cfg_.facts.vram_bytes));
+-    if (!has_images && paged && req.start_pos > 0 && total <= k_short_prefill_tokens &&
++    if (!state_->kv_resident.is_active() && !has_images && paged &&
++        req.start_pos > 0 && total <= k_short_prefill_tokens &&
+         !req.cancel.is_requested() &&
+         state_->batch_pool_initialized && (!state_->has_ple || use_uva_ple) &&
+         short_bucket_rows <= state_->batch_logits_rows && state_->dev_batch_tokens != nullptr &&
+@@ -4293,6 +4295,11 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
+         cuda::sync_setup(stream_.get());
+         encoded_imgs.clear();
+     }
++    if (state_->kv_resident.is_active() && req.start_pos >= 65536 && total <= 256) {
++        cuda::sync_download(stream_.get());
++        std::fprintf(stderr, "tail prefill synced slot=%d pos=%d tokens=%d\n",
++                     slot_id, req.start_pos, total);
++    }
+     return PrefillResult{req.wants_logits ? last_logits_ptr : nullptr, done, false};
+ }
+ 
+@@ -4300,12 +4307,20 @@ std::vector<PrefillResult> Qwen4Runtime::prefill_batch(std::span<const PrefillRe
+                                                        draft::Drafter* drafter) {
+     if (reqs.empty()) return {};
+     if (reqs.size() == 1) return {prefill(reqs[0], drafter)};
+-    if (weights_->spill_moe != nullptr) return ModelRuntime::prefill_batch(reqs, drafter);
++    const bool lane_pack = state_->kv_resident.is_active() && reqs.size() <= 8 &&
++        std::all_of(reqs.begin(), reqs.end(), [](const PrefillRequest& r) {
++            return r.start_pos >= 65536 && !r.tokens.empty() && r.tokens.size() <= 128 &&
++                   r.images.empty() && !r.page_ids.empty() && !r.cancel.is_requested();
++        });
++    if ((state_->kv_resident.is_active() && !lane_pack) || weights_->spill_moe != nullptr) {
++        return ModelRuntime::prefill_batch(reqs, drafter);
++    }
+ 
+     const bool use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
+     bool all_small_graphed =
+-        graphs_enabled_ && state_->batch_pool_initialized && (!state_->has_ple || use_uva_ple) &&
+-        state_->dev_batch_tokens != nullptr && state_->host_batch_tokens_pinned != nullptr;
++        !lane_pack && graphs_enabled_ && state_->batch_pool_initialized &&
++        (!state_->has_ple || use_uva_ple) && state_->dev_batch_tokens != nullptr &&
++        state_->host_batch_tokens_pinned != nullptr;
+     for (const PrefillRequest& req : reqs) {
+         if (!all_small_graphed) break;
+         const int n = static_cast<int>(req.tokens.size());
+@@ -4420,6 +4435,11 @@ std::vector<PrefillResult> Qwen4Runtime::prefill_batch(std::span<const PrefillRe
+     run_prefill_chunk(slices, true, total_tokens, use_ple_async, ple_uva, chunk_ple_slot, {},
+                       nullptr, {}, drafter, false, false);
+ 
++    if (lane_pack) {
++        state_->kv_resident.wait_d2h_on_compute(stream_.get());
++        cuda::sync_download(stream_.get());
++        std::fprintf(stderr, "lane packed n=%zu tokens=%d\n", reqs.size(), total_tokens);
++    }
+     for (std::size_t b = 0; b < reqs.size(); ++b) results[b].last_logits_dev = slices[b].logits_out;
+     return results;
+ }
+diff --git a/src/models/qwen4/internal.h b/src/models/qwen4/internal.h
+index 464ea8e..a26b593 100644
+--- a/src/models/qwen4/internal.h
++++ b/src/models/qwen4/internal.h
+@@ -456,6 +456,14 @@ struct State {
+     int max_pages_per_slot = 0;
+     int fitted_spec_verify_rows = 0;
+     int checkpoint_slots = 0;
++    struct Endpoint {
++        cuda::PinnedHost bytes;
++        std::vector<int32_t> metadata;
++        int pos = 0;
++        unsigned generation = 0;
++        bool ready = false;
++    };
++    std::vector<Endpoint> endpoint_bank;
+     bool batch_pool_initialized = false;
+     int64_t kv_k_page_stride = 0;
+     int64_t kv_v_page_stride = 0;
+diff --git a/src/models/qwen4/state.cpp b/src/models/qwen4/state.cpp
+index df388dd..48ef779 100644
+--- a/src/models/qwen4/state.cpp
++++ b/src/models/qwen4/state.cpp
+@@ -21,6 +21,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
++#include <cstdio>
+ #include <vector>
+ 
+ namespace seppia::models::qwen4 {
+@@ -82,6 +83,9 @@ BatchSpec Qwen4Runtime::batch_spec() const noexcept {
+     s.checkpoint_slots = state_->batch_pool_initialized
+                              ? state_->checkpoint_slots
+                              : (has_rec ? k_max_checkpoint_slots : 0);
++    if (state_->batch_pool_initialized && !state_->endpoint_bank.empty()) {
++        s.host_checkpoint_slots = static_cast<int>(state_->endpoint_bank.size());
++    }
+     s.kv_page_bytes = kv_page_bytes_total();
+     s.slot_state_bytes = measure_slot_state_bytes();
+     const std::size_t sampler_slot_b = models::Sampler::per_slot_state_bytes(model_.vocab_size);
+@@ -114,6 +118,9 @@ BatchSpec Qwen4Runtime::batch_spec() const noexcept {
+     const int gdn_hd = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim;
+     const int gdn_ck = model_.gdn_conv_k > 0 ? model_.gdn_conv_k : k_gdn_conv_k;
+     s.supports_batch_trees =
++        // Tree compaction indexes full page IDs directly. Linear verification
++        // keeps accepted tokens contiguous and uses the resident mapping.
++        !state_->kv_resident.is_active() &&
+         s.supports_device_drafts && (state_->num_gdn == 0 || (gdn_hd == 128 && gdn_ck == 4));
+     return s;
+ }
+@@ -611,6 +618,12 @@ void Qwen4Runtime::init_batch_pool(const PoolConfig& cfg) {
+     resize_mtp_drafter_ctx(drafter_, total_ctx);
+     kernels::dense::q8_1_prewarm_scratch(stream_.get());
+     state_->mapped_kv_pages = math::ceil_div(state_->mapped_ctx, kernels::attn::k_kv_page_tokens);
++    state_->endpoint_bank.clear();
++    if (state_->kv_resident.is_active() && state_->checkpoint_slots == 1 &&
++        (state_->max_slots == 4 || state_->max_slots == 8)) {
++        state_->endpoint_bank.resize(static_cast<std::size_t>(state_->max_slots));
++        std::fprintf(stderr, "endpoint bank=%d device_reserved=1\n", state_->max_slots);
++    }
+     state_->batch_pool_initialized = true;
+ }
+ 
+@@ -726,6 +739,58 @@ void Qwen4Runtime::set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
+ }
+ 
+ void Qwen4Runtime::copy_slot(SlotRef dst_ref, SlotRef src_ref) {
++    const bool save = dst_ref.kind == SlotKind::checkpoint;
++    const bool load = src_ref.kind == SlotKind::checkpoint;
++    auto& bank = state_->endpoint_bank;
++    if (!bank.empty() && (save || load)) {
++        SEPPIA_CHECK(save != load, "qwen4: invalid host checkpoint direction");
++        const auto active = save ? src_ref : dst_ref;
++        const int cid = save ? dst_ref.id : src_ref.id;
++        SEPPIA_CHECK(cid >= 0 && static_cast<std::size_t>(cid) < bank.size(),
++                     "qwen4: host checkpoint outside bank");
++        const auto slot = static_cast<std::size_t>(resolve_phys_slot(*state_, active));
++        auto& rec = bank[static_cast<std::size_t>(cid)];
++        Stream stream = stream_.get();
++        cuda::PackPlan plan;
++        SEPPIA_CHECK(describe_page_segments({}, active, plan) && plan.total_bytes > 0 &&
++                         plan.total_bytes <= (256u << 20),
++                     "qwen4: invalid endpoint layout");
++        if (save) {
++            rec.ready = false;
++            if (!rec.bytes) rec.bytes = cuda::PinnedHost(plan.total_bytes, 4ull << 30);
++            SEPPIA_CHECK(rec.bytes.is_pinned(), "checkpoint pin unavailable");
++            rec.metadata = pack_slot_metadata(active);
++            rec.pos = state_->host_slot_pos.at(slot);
++        }
++        SEPPIA_CHECK((save || rec.ready) && rec.bytes.bytes() == plan.total_bytes,
++                     "qwen4: incomplete endpoint");
++        prepare_page_transfer(stream, active);
++        std::size_t offset = 0;
++        for (const auto& seg : plan.segments) {
++            SEPPIA_CHECK(seg.bytes <= rec.bytes.bytes() - offset, "qwen4: invalid endpoint segment");
++            auto* host = rec.bytes.data() + offset;
++            if (save) {
++                CUDA_CHECK(cudaMemcpyAsync(host, seg.ptr, seg.bytes, cudaMemcpyDeviceToHost, stream));
++            } else {
++                CUDA_CHECK(cudaMemcpyAsync(seg.ptr, host, seg.bytes, cudaMemcpyHostToDevice, stream));
++            }
++            offset += seg.bytes;
++        }
++        SEPPIA_CHECK(offset == rec.bytes.bytes(), "qwen4: incomplete endpoint copy");
++        if (load) finalize_page_unpack(stream, active);
++        cuda::sync_download(stream);
++        if (load) {
++            unpack_slot_metadata(active, rec.metadata);
++            state_->host_slot_pos.at(slot) = rec.pos;
++        } else {
++            ++rec.generation;
++            rec.ready = true;
++        }
++        std::fprintf(stderr, "endpoint %s id=%d gen=%u active=%d bytes=%zu synced=1\n",
++                     save ? "store" : "load", cid, rec.generation, active.id, offset);
++        return;
++    }
++
+     const int dst = resolve_phys_slot(*state_, dst_ref);
+     const int src = resolve_phys_slot(*state_, src_ref);
+     if (dst == src) return;
