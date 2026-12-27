@@ -4,13 +4,22 @@ import hashlib
 import json
 
 
-# A single active stream uses the first four-client fixture with more log rows.
+# Extended layouts keep the four-client codes and change only the filler length.
 SOLO_ROWS = {"solo256": 17039, "solo512": 33423, "solo1m": 66191}
-LAYOUTS = {"four": "ABCD", "eight": "ABCDEFGH", "mixed": "ABCDEF",
+EXTENDED_ROWS = {**SOLO_ROWS, "pair1m": 66191, "quad512": 33423}
+LAYOUTS = {"pair1m": "AB", "quad512": "ABCD",
+           "four": "ABCD", "eight": "ABCDEFGH", "mixed": "ABCDEF",
            **{key: "A" for key in SOLO_ROWS}}
 
+DIRECT_EDIT = (
+    "Using the latest corrected codes, return the Python assignment CODES = (...) "
+    "with integers in ORCHID, JUNIPER, MAPLE order, then a newline and only a flat JSON "
+    "object with lowercase keys maple, juniper, orchid in that order and the corresponding integers. "
+    "Start directly with CODES. No headings, blank lines, markdown, explanation or tool calls."
+)
 
-def example(agent, task, layout="four"):
+
+def example(agent, task, layout="four", *, direct_edit=False):
     """Return a list of chat messages and the expected answer for one client."""
     if layout not in LAYOUTS or agent not in range(len(LAYOUTS[layout])):
         raise ValueError("Unknown client or layout")
@@ -23,8 +32,8 @@ def example(agent, task, layout="four"):
     a = 2192671 + 1192671 * agent
     b, c = a + 372549, a + 745098
     workspace = "Workspace"
-    if layout in SOLO_ROWS:
-        n = SOLO_ROWS[layout]
+    if layout in EXTENDED_ROWS:
+        n = EXTENDED_ROWS[layout]
     elif layout != "four":
         n = 17039 if layout == "mixed" and agent < 2 else 8769
         a = 1100000 + 500731 * agent
@@ -55,7 +64,8 @@ def example(agent, task, layout="four"):
            "JUNIPER, ORCHID order. Only the three codes separated by spaces.")
     if task == "correct":
         return messages, f"{c} {corrected} {a}"
-    follow("Using the corrected codes, output exactly two lines with no markdown or explanations. "
+    follow(DIRECT_EDIT if direct_edit else
+           "Using the corrected codes, output exactly two lines with no markdown or explanations. "
            "Line 1: edit the Python assignment CODES = () to contain the three current integers in "
            "ORCHID, JUNIPER, MAPLE order as a tuple. Line 2: supply only a flat JSON object of "
            'mock lookup arguments with lowercase keys "maple", "juniper", "orchid" and current '
@@ -69,18 +79,20 @@ def main():
     parser.add_argument("client", choices=list("ABCDEFGH"))
     parser.add_argument("--layout", choices=LAYOUTS, default="four")
     parser.add_argument("task", choices=["ramp", "read", "correct", "edit"])
+    parser.add_argument("--direct-edit", action="store_true",
+                        help="Use the explicit edit instruction without numbered labels")
     parser.add_argument("--body", action="store_true", help="Print just the local request JSON")
     args = parser.parse_args()
     i = "ABCDEFGH".index(args.client)
     try:
-        messages, expected = example(i, args.task, args.layout)
+        messages, expected = example(i, args.task, args.layout, direct_edit=args.direct_edit)
     except ValueError as err:
         parser.error(str(err))
     if args.body:
         print(json.dumps(dict(messages=messages, model="qwen4-35b-a3b", seed=8110+i,
                               max_tokens=192, temperature=0, stream=True,
                               stream_options={"include_usage": True},
-                              reasoning_effort="off" if args.layout in SOLO_ROWS else "none")))
+                              reasoning_effort="off" if args.layout in EXTENDED_ROWS else "none")))
     else:
         print("messages SHA-256", hashlib.sha256(json.dumps(messages).encode()).hexdigest())
         print("expected answer SHA-256", hashlib.sha256(expected.encode()).hexdigest())

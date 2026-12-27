@@ -4,7 +4,29 @@ December 27, 2026 · ASUS Turbo RTX 3090 24 GiB · PCIe 4.0 ×16 · Ryzen 9 9950
 
 We measured the time to work with an existing conversation and the cost of reading it for the first time. Each active client used a separate synthetic audit log. The four- and eight-agent measurements include simultaneous generation by every worker on each warm request. The initial histories loaded in staggered order.
 
-## Initial load and follow-ups
+## Direct edit instructions and a larger shared pool
+
+We repeated the 1M test with one change to the edit request. The original wording included numbered line labels that the model sometimes copied. The revised request names the assignment, specifies the tuple and JSON field order and asks for exactly one newline without headings. We kept the same expected bytes and grader. No postprocessing. The new instruction was 14 tokens shorter. That change and run-to-run variability limit what we can infer about the cause.
+
+| Trial | Agents × budget | Initial tokens each | Cold wall (s) | Warm tokens | Warm wall (s) | Mean worker tok/s | Aggregate tok/s | Median first text | Exact long | Short checks |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| LABEL149 | 1 × 1M | 1,048,076 | 387.50 | 190 | 1.105748 | 176.95 | 171.83 | 90.19 ms | 5/5 | 3/3 |
+| PAIR150 | 2 × 1M | 1,048,076 | 760.46 | 380 | 1.733675 | 115.15 | 219.19 | 142.01 ms | 10/10 | 6/6 |
+| QUAD151 | 4 × 512K | 523,788 | 489.12 | 760 | 2.538026 | 77.31 | 299.45 | 220.50 ms | 20/20 | 11/12 |
+
+| Warm aggregate tok/s | Recall | Correction | New edit | Repeated edit |
+|---|---:|---:|---:|---:|
+| LABEL149 | 110.43 | 91.91 | 198.32 | 263.66 |
+| PAIR150 | 161.86 | 140.50 | 223.61 | 308.38 |
+| QUAD151 | 232.24 | 197.11 | 306.76 | 398.98 |
+
+The first six measured prompts and responses matched SOLO148 byte for byte. LABEL149 then produced the two requested lines and repeated the edit correctly. The original failed run is preserved below. In PAIR150, the first agent matched all eight LABEL149 responses. Both streams overlapped on all four warm tasks and all eight follow-ups reused their prefixes. Initial loading remained staggered.
+
+The solo trial retained a shared 1,048,576-token pool. For the larger trials we set `--ctx 2097152` and a separate API limit of `--max-model-len 1048576` for two agents or `--max-model-len 524288` for four. Four server slots remained available. Each history stayed within the model's declared limit. The INT8 host mirror requires 21.25 GiB at full capacity and the device index about 640 MiB. All experts stayed in VRAM. The inputs remain highly repetitive and the checks cover short responses. These results do not measure general long-context coding accuracy.
+
+QUAD151 restored 16/16 warm checkpoints. All four clients streamed together on each warm task. All 12 short responses matched FOUR145 byte for byte, including worker 3’s invalid Python. Measured warm rates were 113.13 and 117.16 tok/s for the pair and 76.92, 76.36, 77.70 and 78.26 tok/s for the quartet. Minimum sampled free VRAM was 903 MiB in both larger runs. The lowest sampled available system RAM was 15.02 GiB. No disk KV was used.
+
+## Original numbered instruction
 
 | Run | Active × budget | Initial tokens each | Cold group (s) | Warm output tokens | Warm group time (s) | Aggregate tok/s | Long exact | Short checks |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -37,18 +59,26 @@ These are narrow synthetic checks with repetitive input and short outputs. Succe
 We built on [Sfumato AI’s Seppia v0.8.5](https://github.com/sfumato-ai/seppia/releases/tag/v0.8.5). Thanks to [Ash’s HorizonKV](https://github.com/ashhart/HKV) for the research direction. These runs use Seppia’s resident KV path and our experimental changes. They contain no HKV code. See [model and drafter credits](README.md#upstream-credits-and-our-changes) and [the earlier builds](PCIE.md).
 
 - Qwen4-35B-A3B UD-IQ4_XS with hybrid DFlash2, seven draft positions, multi-slot speculation, CUDA graphs off, vision off, INT8 KV, dense and drafter settings, host embeddings and 2,048-token prefill chunks. All model experts fit in VRAM.
-- The pool holds 1,048,576 logical positions. It uses 139,264 resident positions, a host RAM mirror and no disk KV. The solo measurements used one active client on the same four-slot server configuration as FOUR145. CACHE134 used eight slots. One device checkpoint was reserved with one host endpoint per slot.
+- The original pool holds 1,048,576 logical positions. It uses 139,264 resident positions, a host RAM mirror and no disk KV. The solo measurements used one active client on the same four-slot server configuration as FOUR145. CACHE134 used eight slots. One device checkpoint was reserved with one host endpoint per slot.
 - The experimental build restores target and draft state, verifies up to 16 rows on the restored path and prefetches pages using the first verification row. Executable SHA-256 `94f831e392cc8250e0c22ec33d07cccf86f84d7da29a2fd30532d77c7c3474fc`. The public [launchers](SWARM.md) cover different builds. The input generator below reproduces the synthetic inputs. The experimental engine is outside this release.
 
 ## What fits in RAM?
 
-During SOLO148 the lowest sampled host memory available was 27.05 GiB and at least 1,343 MiB of VRAM was free at the sampled times. The model metadata and this server configuration specify **1,048,576 positions**. Our INT8 mirror uses ten attention layers with two KV heads each. Per head it stores 256 key bytes, 256 value bytes and 32 bytes of scales. That gives 10,880 bytes per token, or **10.625 GiB per 1,048,576 positions**. The GPU also keeps a growing index, about 320 MiB at that size, in addition to its resident window.
+During SOLO148 the lowest sampled host memory available was 27.05 GiB and at least 1,343 MiB of VRAM was free at the sampled times. The model metadata and the SOLO148 server specify **1,048,576 positions**. The larger trials use two or four independent histories with a larger shared pool. Our INT8 mirror uses ten attention layers with two KV heads each. Per head it stores 256 key bytes, 256 value bytes and 32 bytes of scales. That gives 10,880 bytes per token, or **10.625 GiB per 1,048,576 positions**. The GPU also keeps a growing index, about 320 MiB at that size, in addition to its resident window.
 
 On this host, Linux exposed 58.71 GiB. Seppia’s default Linux pinned-memory ceiling was about 44.03 GiB. The per-layer embedding table and drafter account for about 10.73 and 0.125 GiB respectively. Even if every remaining pinned byte were available to the mirror, that would buy at most about **3.27 million total positions** in 8,192-token slabs. Allowing 2 GiB for other pinned allocations gives about 3.07 million. These are storage estimates across all agents. They assume sufficient VRAM, unchanged cache layout and available host memory. We did not test longer positions than the model declares.
 
 For the calculation see Seppia v0.8.5’s [host pin limit](https://github.com/sfumato-ai/seppia/blob/v0.8.5/include/seppia/types.h), [planning rules](https://github.com/sfumato-ai/seppia/blob/v0.8.5/src/gpu/memory_plan.cpp), [INT8 storage](https://github.com/sfumato-ai/seppia/blob/v0.8.5/src/kernels/attn/gqa_qsa.h) and [Qwen4 index layout](https://github.com/sfumato-ai/seppia/blob/v0.8.5/src/models/qwen4/arch.h).
 
 ## Regenerate the inputs offline
+
+For the direct instruction trials use the following commands. Omit `--direct-edit` for the original numbered wording. This switch affects only the final user message of the edit task. Use A for the solo trial, A–B for the pair and A–D for the four-client run.
+
+```bash
+python3 tools/four_clients.py A edit --layout solo1m --direct-edit
+python3 tools/four_clients.py B edit --layout pair1m --direct-edit
+python3 tools/four_clients.py D edit --layout quad512 --direct-edit
+```
 
 Use Python 3. The default output contains hashes. Add `--body` for the complete request JSON. The commands do not send requests.
 

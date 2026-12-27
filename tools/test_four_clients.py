@@ -30,11 +30,11 @@ class FourClients(unittest.TestCase):
             with self.assertRaises(ValueError):
                 example(*args)
 
-    def check_layout(self, layout, count, expected):
+    def check_layout(self, layout, count, expected, *, direct_edit=False):
         pairs = set()
         for agent in range(count):
             for task in ("read", "correct", "edit"):
-                messages, answer = example(agent, task, layout)
+                messages, answer = example(agent, task, layout, direct_edit=direct_edit)
                 pairs.add(digest(json.dumps(messages)) + digest(answer))
         self.assertEqual(len(pairs), 3 * count)
         self.assertEqual(digest("".join(sorted(pairs))), expected)
@@ -53,6 +53,24 @@ class FourClients(unittest.TestCase):
                     example(0, "ramp", layout)
         for task in ("read", "correct", "edit"):
             self.assertEqual(example(0, task, "solo256"), example(0, task, "four"))
+
+    def test_direct_edit_preserves_payload(self):
+        for layout, count, fingerprint in (
+            ("solo1m", 1, "54531bed71ab8e116077b65c1ed742bd8580610f0a6638f8a043506c024a6553"),
+            ("pair1m", 2, "7a66b1bcd1a35e7b8f5ca69c3575dbf4d1245666774bf7b0e8fba65214cdd106"),
+            ("quad512", 4, "5569be8ae2303f7e1773217989cb8ab9a96172654c4ee362c788b5ed593e13fe"),
+        ):
+            with self.subTest(layout=layout):
+                self.check_layout(layout, count, fingerprint, direct_edit=True)
+                with self.assertRaises(ValueError):
+                    example(count, "read", layout)
+                for i in range(count):
+                    prior, expected = example(i, "edit", layout)
+                    direct, answer = example(i, "edit", layout, direct_edit=True)
+                    self.assertEqual(expected, answer)
+                    self.assertEqual(prior[:-1], direct[:-1])
+                    self.assertNotIn("Line 1:", direct[-1]["content"])
+                    self.assertIn("Start directly with CODES.", direct[-1]["content"])
 
     def test_eight(self):
         self.check_layout("eight", 8,

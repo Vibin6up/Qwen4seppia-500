@@ -12,7 +12,21 @@ We assembled the single-stream experiment on top of [Sfumato AI’s Seppia](http
 
 All three rates include the wait for first text. The short tests used stock Seppia and a shared 128K pool. The long test used an experimental build and a 1,048,576-token pool with checkpoints in system RAM. The workloads have different scoring rules.
 
-## One, four and eight active agents at 275 W
+## Two million tokens across active agents at 275 W
+
+One 24 GiB ASUS Turbo RTX 3090 ran **two 1M histories** or **four 512K histories** with Qwen4-35B-A3B UD-IQ4_XS. We used a shared 2,097,152-token pool and kept all experts on the GPU. Each agent stayed inside the model's declared context. Initial loading was staggered. Every active agent streamed at the same time on each warm task.
+
+| Active × budget | Initial tokens each | Initial group time | Mean tok/s per agent | Aggregate tok/s | Warm first text p50 | Long checks | Short checks |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 × 1M control | 1,048,076 | 387.50 s | 176.95 | 171.83 | 90 ms | 5/5 | 3/3 |
+| 2 × 1M | 1,048,076 | 760.46 s | 115.15 | **219.19** | 142 ms | 10/10 | 6/6 |
+| 4 × 512K | 523,788 | 489.12 s | 77.31 | **299.45** | 221 ms | 20/20 | 11/12 |
+
+All 24 warm requests across the two larger runs reused their checkpoints. The four-agent run repeated an earlier short Python syntax error. The original single-agent 1M test failed a two-line edit by adding headings. We removed the numbered cues in the request and asked for the assignment first. The replay passed the unchanged exact checks. No output was cleaned up.
+
+Rates include first text and exclude initial loading. The long checks cover synthetic recall, correction and two edits. [Task timings, memory use, original failure and revised prompts](LONG-CONTEXT.md#direct-edit-instructions-and-a-larger-shared-pool)
+
+## Earlier comparison with a 1M shared pool
 
 **One agent completed the four 256K follow-ups in 0.76 seconds. Eight agents completed 32 follow-ups in 3.54 seconds.** We used the same experimental Seppia executable, Qwen4-35B-A3B UD-IQ4_XS weights and hybrid DFlash2 on a single ASUS Turbo RTX 3090. All clients streamed together on every multi-agent follow-up.
 
@@ -22,8 +36,6 @@ All three rates include the wait for first text. The short tests used stock Sepp
 | 1 | 512K | 523,788 | 235.46 | **230.52** | 69 ms | 4/4 |
 | 4 | 256K | 261,644 | 91.29 | **357.63** | 183 ms | 16/16 |
 | 8 | 128K | 130,558 | 54.25 | **428.91** | 318 ms | 32/32 |
-
-**One agent also read 1,048,076 tokens in one prompt.** Initial recall took 388.90 seconds. Cached recall reached 107.59 tok/s and the correction reached 91.12 tok/s. The edit added two labels around the correct values and failed the exact format check. Testing stopped before the repeat, so the 1M trial has no four-task rate. [See the partial result and RAM estimate](LONG-CONTEXT.md).
 
 In each completed run above, every agent returned 190 tokens across recall, a correction, a new edit and a repeated edit. Per-agent rates use each request's own elapsed time. Aggregate includes the time to start and finish each group, even for one agent. Both include first text and exclude initial loading. The eight-agent run used shorter histories. The runs in the table passed all long checks. One of four short Python responses failed to parse in the four-agent run.
 
