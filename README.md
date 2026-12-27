@@ -6,12 +6,23 @@ We assembled the single-stream experiment on top of [Sfumato AI’s Seppia](http
 
 **Four 256K or eight 128K agents streamed together on one RTX 3090 Founders Edition.** Both layouts used a shared 1,048,576-token pool with Qwen4-35B-A3B UD-IQ4_XS and an experimental Seppia v0.8.5 build. Every follow-up group showed overlapping output from all clients.
 
+### Bounded speculative decoding after restoration
+
+| Agents × budget each | Mean worker tok/s | Warm aggregate tok/s | Change vs direct | Exact long | Prefix hits | Short checks |
+|---|---:|---:|---:|---:|---:|---:|
+| 4 × 256K | 62.241 | **237.913** | +27.7% | 20/20 | 16/16 | 11/12 |
+| 8 × 128K | 30.579 | **240.083** | +16.7% | 40/40 | 32/32 | 23/24 |
+
+The [draft restoration patch and reproduction notes](DRAFT-RESTORE.md) cover saving DFlash2 state with the target checkpoint, linear verification and a larger shared resident window. Both layouts missed the same short coding case. The eight-client control passed that case. Short throughput also fell. These are single synthetic trials, and quality parity remains unproven.
+
+### Direct decoding controls
+
 | Concurrent agents | Budget each | Initial tokens each | Mean worker tok/s | Aggregate tok/s | Long checks | Warm prefix hits | Short checks |
 |---:|---:|---:|---:|---:|---:|---:|---:|
 | 4 | 256K | 261,644 | 47.877 | **186.346** | 20/20 | 16/16 | 11/12 |
 | 8 | 128K | 130,558 | 26.123 | **205.765** | 40/40 | 32/32 | 24/24 |
 
-Warm rates include waiting and input processing across four follow-ups. Initial fills took 247.08 s and 194.87 s respectively. One short coding answer hit the length cap. **The 1,117.12 tok/s result below used short prompts.** We have yet to reach 1,000 tok/s on these near-full histories. Restored speculative decoding faulted, so both rows use direct decoding after long cache hits.
+Warm rates include waiting and input processing across four follow-ups. Initial fills took 247.08 s and 194.87 s respectively. One short coding answer hit the length cap. **The 1,117.12 tok/s result below used short prompts.** We have yet to reach 1,000 tok/s on these near-full histories. The two controls used direct decoding after long cache hits. Earlier speculative builds faulted.
 
 [See per-task and per-worker speeds, failures, patches and reproduction steps](LONG-CONTEXT.md)
 

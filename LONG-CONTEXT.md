@@ -2,6 +2,8 @@
 
 December 26, 2026 · RTX 3090 Founders Edition · 24 GiB · 310 W · Qwen4-35B-A3B UD-IQ4_XS
 
+This page records the **direct decoding controls**. The [bounded draft restoration experiment](DRAFT-RESTORE.md) adds a third patch and uses a larger resident window. The CUDA fault below occurred with the earlier build.
+
 **All clients streamed together during each of four follow-up tasks in both layouts.** The first fill was much slower and peaked at one text stream. Eight workers provided 10.4% more aggregate throughput than four in these configurations. Four gave a faster response stream per worker and twice the context budget. The 1,000 tok/s long-context goal remains open.
 
 | Measurement | Four clients | Eight clients |

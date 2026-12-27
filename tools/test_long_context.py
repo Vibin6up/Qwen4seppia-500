@@ -59,6 +59,7 @@ class LongContext(unittest.TestCase):
         root = Path(__file__).resolve().parents[1] / "patches" / "long"
         for name, digest in [
             ("host-direct", "75fcd438ae74aa97d313e4db140b8def67580c71f8e630675f1c89d9ebfc9974"),
+            ("draft-restore", "99952ed3a32343b6579e87c437c3fd6b7c5aff1bb687d67367b2307340a1c6d2"),
             ("matrix", "2deb13ed608c4cb0fa7e6297643052fbd0fe8640e66ce22bc485d14052bd5e33"),
         ]:
             self.assertEqual(hashlib.sha256((root / (name + ".patch")).read_bytes()).hexdigest(), digest)

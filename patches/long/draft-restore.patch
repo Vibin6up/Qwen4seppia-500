@@ -1,0 +1,218 @@
+diff --git a/include/seppia/draft.h b/include/seppia/draft.h
+index 7d667fb..51d02cc 100644
+--- a/include/seppia/draft.h
++++ b/include/seppia/draft.h
+@@ -302,6 +302,9 @@ class Drafter {
+     virtual void init_slots(int /*neural_slots*/, int /*suffix_slots*/, Stream /*stream*/) {}
+     virtual void warm_slots(std::span<const int> /*slot_counts*/, int /*verify_row_cap*/,
+                             Stream /*stream*/, std::size_t /*vram_floor_bytes*/ = 0) {}
++    // Optional per-checkpoint neural state. An unsupported implementation must
++    // never authorize neural proposals on an incomplete restored prefix.
++    virtual bool transfer_ring(int32_t, int, int, bool, Stream) { return false; }
+     virtual void reset_slot(int32_t /*slot_id*/, Stream /*stream*/) {}
+     virtual void retain_slot_prefix(int32_t /*slot_id*/, int /*prefix_tokens*/, Stream /*stream*/) {}
+     virtual void observe_slot(int32_t /*slot_id*/, int /*start_pos*/,
+diff --git a/src/engine/loop.cpp b/src/engine/loop.cpp
+index b0b3280..57008e7 100644
+--- a/src/engine/loop.cpp
++++ b/src/engine/loop.cpp
+@@ -1290,6 +1290,12 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
+             slot_id, 0,
+             std::span<const int32_t>(ar->all_tokens.data(), static_cast<std::size_t>(start_pos)),
+             nullptr, runtime_.stream());
++        if (batch_spec_.host_checkpoint_slots > 0) {
++            SEPPIA_CHECK(!tried_restore && match.checkpoint_slot >= 0 &&
++                             drafter_->transfer_ring(slot_id, match.checkpoint_slot, start_pos,
++                                                    false, runtime_.stream()),
++                         "missing or mismatched draft ring on admission");
++        }
+         ar->suffix_synced_pos = start_pos;
+     }
+ 
+@@ -1449,6 +1455,13 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
+             if (!ck.tail_dst_pages.empty()) {
+                 runtime_.copy_kv_pages(ck.tail_dst_pages, ck.tail_src_pages);
+             }
++            if (batch_spec_.host_checkpoint_slots > 0 && drafter_) {
++                runtime_.sync_pending_draft_prompt();
++                SEPPIA_CHECK(split.split_to_save == split.next_pos &&
++                                 drafter_->transfer_ring(active_req.slot_id, ck.checkpoint_slot,
++                                                        split.next_pos, true, runtime_.stream()),
++                             "incomplete draft ring save");
++            }
+             save.commit();
+         }
+         if (ck.checkpoint_slot >= 0) {
+diff --git a/src/engine/loop_decode.cpp b/src/engine/loop_decode.cpp
+index f4b2ce9..428559c 100644
+--- a/src/engine/loop_decode.cpp
++++ b/src/engine/loop_decode.cpp
+@@ -3,6 +3,7 @@
+ #include <string_view>
+ #include "engine/loop.h"
+ 
++#include "core/check.h"
+ #include "core/checked.h"
+ #include "core/math.h"
+ #include "core/perf.h"
+@@ -1309,6 +1310,12 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
+                     std::span<const int32_t>(target->all_tokens.data(),
+                                              static_cast<std::size_t>(start_pos_tokens)),
+                     nullptr, runtime_.stream());
++                if (batch_spec_.host_checkpoint_slots > 0) {
++                    SEPPIA_CHECK(match.checkpoint_slot >= 0 &&
++                                     drafter_->transfer_ring(new_slot_id, match.checkpoint_slot,
++                                                            start_pos_tokens, false, runtime_.stream()),
++                                 "missing or mismatched draft ring on readmission");
++                }
+             }
+         }
+         const std::vector<int32_t> penalty_history =
+@@ -1507,18 +1514,22 @@ void Loop::step_batched_decode() {
+     const int page_tokens = kv_pool_.config().page_tokens;
+     const draft::SlotCaps slot_caps = drafter_ ? drafter_->slot_caps() : draft::SlotCaps{};
+     const int drafter_max_tokens = drafter_ ? drafter_->max_tokens() : 0;
++    const bool restored_batch = std::any_of(
++        decode_indices.begin(), decode_indices.end(), [&](std::size_t i) {
++            return active_[i]->req->stats.reused_tokens >= 65536;
++        });
++    // Measured profile requires >= 8,704 resident pages. 16 rows * (512
++    // sparse selections + 2 tail pages) <= 8,224 even without overlap.
++    const bool bounded_restore = restored_batch && batch_spec_.host_checkpoint_slots > 0;
++    const int row_limit = bounded_restore ? 16 : models::k_max_spec_verify_rows;
+     const int max_verify_rows = models::floor_verify_bucket_rows(
+-        std::min(batch_spec_.max_spec_verify_rows, models::k_max_spec_verify_rows));
++        std::min(batch_spec_.max_spec_verify_rows, row_limit));
+     const int eff_verify_cap = draft::effective_verify_row_cap(
+         active_decode_count, max_verify_rows, batch_spec_.has_offloaded_experts);
+     const int max_neural_slots =
+         std::min(batch_spec_.max_neural_spec_slots, slot_caps.max_neural_slots);
+     const int max_suffix_slots =
+         std::min(batch_spec_.max_suffix_spec_slots, slot_caps.max_suffix_slots);
+-    const bool restored_batch = std::any_of(
+-        decode_indices.begin(), decode_indices.end(), [&](std::size_t i) {
+-            return active_[i]->req->stats.reused_tokens >= 65536;
+-        });
+     static const std::string_view mode = [] {
+         const char* tag = std::getenv("COMBINE_RESTORE");
+         return std::string_view(tag ? tag : "");
+@@ -2129,6 +2140,8 @@ void Loop::step_batched_decode() {
+ 
+     const auto step_t0 = now();
+     if (restored_batch) {
++        SEPPIA_CHECK(!bounded_restore || row_cursor <= max_verify_rows,
++                     "restored batch exceeds resident verification budget");
+         std::fprintf(stderr, "restored decode active=%d rows=%d spec=%d graph=%d tree=%d\n",
+                      active_decode_count, row_cursor, int(allow_spec), int(warm_graph), int(used_batch_tree));
+     }
+diff --git a/src/models/common/dflash2.h b/src/models/common/dflash2.h
+index c957ba8..e159586 100644
+--- a/src/models/common/dflash2.h
++++ b/src/models/common/dflash2.h
+@@ -243,6 +243,7 @@ class DFlash2 final : public draft::Drafter {
+     void init_slots(int neural_slots, int suffix_slots, Stream stream) override;
+     void warm_slots(std::span<const int> slot_counts, int verify_row_cap, Stream stream,
+                     std::size_t vram_floor_bytes = 0) override;
++    bool transfer_ring(int32_t slot, int id, int pos, bool save, Stream stream) override;
+     void reset_slot(int32_t slot_id, Stream stream) override;
+     void retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) override;
+     void observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
+@@ -333,6 +334,11 @@ class DFlash2 final : public draft::Drafter {
+     weights::Dense succ_codebook_{};
+     std::vector<LayerWeights> layers_;
+ 
++    struct RingSnapshot {
++        int pos = -1;
++        std::vector<std::byte> data;
++    };
++    std::array<RingSnapshot, 8> ring_snapshots_;
+     std::byte* kv_ring_base_ = nullptr;
+     std::size_t kv_ring_bytes_ = 0;
+     std::byte* checkpoint_buf_ = nullptr;
+diff --git a/src/models/common/dflash2/slots.cpp b/src/models/common/dflash2/slots.cpp
+index f50a99f..ad6e63f 100644
+--- a/src/models/common/dflash2/slots.cpp
++++ b/src/models/common/dflash2/slots.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cstdio>
+ #include <cstring>
+ 
+ namespace seppia::dflash2 {
+@@ -281,6 +282,32 @@ void DFlash2::prepare_commit_buckets(int verify_row_cap, Stream stream) {
+     }
+ }
+ 
++bool DFlash2::transfer_ring(int32_t slot, int id, int pos, bool save, Stream stream) {
++    if (slot < 0 || slot >= slot_count_ || id < 0 || id >= 8 || pos <= 0 ||
++        kv_ring_bytes_ == 0 || kv_ring_bytes_ > (256u << 20)) return false;
++    auto& snapshot = ring_snapshots_[static_cast<std::size_t>(id)];
++    auto* device = slot_ring_base(slot);
++    if (!device) return false;
++    if (batch_pending_slots_ > 0 && batch_draft_done_) batch_draft_done_.wait(stream);
++    if (save) {
++        snapshot.pos = -1;
++        snapshot.data.resize(kv_ring_bytes_);
++        CUDA_CHECK(cudaMemcpyAsync(snapshot.data.data(), device, kv_ring_bytes_,
++                                   cudaMemcpyDeviceToHost, stream));
++        cuda::sync_download(stream);
++        snapshot.pos = pos;
++    } else {
++        if (snapshot.pos != pos || snapshot.data.size() != kv_ring_bytes_) return false;
++        CUDA_CHECK(cudaMemcpyAsync(device, snapshot.data.data(), kv_ring_bytes_,
++                                   cudaMemcpyHostToDevice, stream));
++        cuda::sync_download(stream);
++        retain_slot_prefix(slot, pos, stream);
++    }
++    std::fprintf(stderr, "ring %s id=%d slot=%d pos=%d bytes=%zu\n",
++                 save ? "store" : "load", id, slot, pos, kv_ring_bytes_);
++    return true;
++}
++
+ void DFlash2::reset_slot(int32_t slot_id, Stream stream) {
+     last_stream_ = stream;
+     preprojected_taps_dev_ = nullptr;
+diff --git a/src/models/common/spec/suffix_hybrid.h b/src/models/common/spec/suffix_hybrid.h
+index 59081ef..8bff33c 100644
+--- a/src/models/common/spec/suffix_hybrid.h
++++ b/src/models/common/spec/suffix_hybrid.h
+@@ -135,6 +135,10 @@ class SuffixHybridMixin : public Base {
+         inner_.warm_slots(slot_counts, verify_row_cap, stream, vram_floor_bytes);
+     }
+ 
++    bool transfer_ring(int32_t slot, int id, int pos, bool save, Stream stream) override {
++        return inner_.transfer_ring(slot, id, pos, save, stream);
++    }
++
+     void reset_slot(int32_t slot_id, Stream stream) override {
+         inner_.reset_slot(slot_id, stream);
+         if (slot_id == 0) aimd_.reset();
+diff --git a/src/models/qwen4/batch.cpp b/src/models/qwen4/batch.cpp
+index 064b5fe..255cfd1 100644
+--- a/src/models/qwen4/batch.cpp
++++ b/src/models/qwen4/batch.cpp
+@@ -307,6 +307,8 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
+                      capture_slots >= 1 && exec_rows <= state_->batch_logits_rows,
+                  "qwen4::step_batch: bucket dimensions out of range");
+ 
++    SEPPIA_CHECK(!state_->kv_resident.is_active() || !req.has_batch_trees(),
++                 "resident KV requires linear verification");
+     const bool use_batch_tree = req.has_batch_trees() && batch_spec().supports_batch_trees &&
+                                 state_->dev_batch_slot_trees != nullptr &&
+                                 capture_slots <= kernels::k_max_batch_tree_slots;
+diff --git a/src/models/qwen4/state.cpp b/src/models/qwen4/state.cpp
+index b1e4b29..f5a1b2f 100644
+--- a/src/models/qwen4/state.cpp
++++ b/src/models/qwen4/state.cpp
+@@ -118,6 +118,9 @@ BatchSpec Qwen4Runtime::batch_spec() const noexcept {
+     const int gdn_hd = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim;
+     const int gdn_ck = model_.gdn_conv_k > 0 ? model_.gdn_conv_k : k_gdn_conv_k;
+     s.supports_batch_trees =
++        // Tree compaction indexes full page IDs directly. Linear verification
++        // keeps accepted tokens contiguous and uses the resident mapping.
++        !state_->kv_resident.is_active() &&
+         s.supports_device_drafts && (state_->num_gdn == 0 || (gdn_hd == 128 && gdn_ck == 4));
+     return s;
+ }
