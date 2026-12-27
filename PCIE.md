@@ -10,7 +10,7 @@ December 26, 2026. We asked whether a faster host connection would make larger s
 
 ## Measurements
 
-We used byte-identical executables for each pair, with identical model and drafter files. The Threadripper 1950X system used PCIe 3.0 ×16 and DDR4. The Ryzen 9 9950X used PCIe 4.0 ×16 and DDR5. Card variants, power limits, hardware configuration, OS builds and local request transport also differed. The percentage changes compare complete systems. We did not isolate the effect of RAM, PCIe or power.
+We used byte-identical executables for each pair, with identical model and drafter files. The Threadripper 1950X system used PCIe 3.0 ×16 and DDR4. The Ryzen 9 9950X used PCIe 4.0 ×16 and DDR5. Card variants, power limits, hardware configuration, OS builds and local request transport also differed. The archived short coding counters also show different expert placement. The 16-row Founders Edition run held 224,919,552 bytes of experts outside VRAM, while the ASUS 275 W run held all experts on the GPU. The percentage changes compare complete systems. We did not isolate the effect of RAM, PCIe or power.
 
 The profiled builds sampled every fourth restored target step. For 16-row samples (19 and 23 respectively), the estimated logical KV payload per step averaged 169 and 167 MB. Mapped copy time fell from 12.93 to 6.30 ms, equivalent to 13.07 and 26.48 GB/s. This estimate uses page counts × 17,408 bytes divided by measured copy time. A hardware bus counter would measure different traffic. Target time averaged 29.79 and 21.46 ms, including the copy. The expert stage also changed from 6.65 to 4.40 ms. Intervals can overlap.
 
@@ -24,13 +24,52 @@ The profiled builds sampled every fourth restored target step. For 16-row sample
 
 The four warm waves produced 1,520 tokens in 5.31437 and 3.57575 seconds. Group wall time includes prompt processing and first text, excluding the initial fill and cooldowns. The per-worker mean uses each client's elapsed time. Equal shares of aggregate throughput are 35.75 and 53.14 tok/s. The eight output intervals overlapped in every warm wave, with at least 252 ms of simultaneous streaming in the ASUS 16-row run. All 32 warm requests reused their prefixes. Two hosts each ran one card independently.
 
-Each configuration passed 40/40 exact long checks. Short mock calls and edits passed 16/16. Short code structure checks fell from 7/8 to 6/8. All three ASUS builds returned identical answers to each other, with three code outputs differing from the FE reference. One changed and passed, one failed on both, and one newly failed. The tests retained hashes, so the specific coding error remains undiagnosed. We cannot claim equal general quality. Short edits alone exceeded 1,000 tok/s on the ASUS at roughly 288 input tokens per client.
+Each configuration passed 40/40 exact long checks. Short mock calls and edits passed 16/16. Short code structure checks fell from 7/8 to 6/8. All three ASUS builds returned identical answers to each other, with three code outputs differing from the FE reference. One changed and passed, one failed on both, and one newly failed. The original runs retained hashes only. A later test reproduced the FE failure below. We cannot claim equal general quality. Short edits alone exceeded 1,000 tok/s on the ASUS at roughly 288 input tokens per client.
+
+## What changed at 300 W on the ASUS
+
+We ran the same eight histories again on December 26, 2026. Only the first row uses the earlier 275 W limit. Each row is one trial. All passed 40/40 long-history checks, including 32/32 restored warm requests in four waves with eight clients overlapping in each. The mean worker rate uses individual request clocks.
+
+| Trial | Resident positions | Warm aggregate tok/s | Mean worker tok/s | Initial median first text | Short code |
+|---|---:|---:|---:|---:|---:|
+| 275 W reference | 139,264 | 425.09 | 54.13 | 78.29 s | 6/8 |
+| 300 W control | 139,264 | 426.91 | 54.76 | 73.40 s | 8/8 |
+| Larger cache, some experts in RAM | 167,936 | 407.24 | 51.39 | 78.33 s | 7/8 |
+| Reverse short prompt slices | 139,264 | 396.36 | 50.37 | 74.85 s | 8/8 |
+| 24 rows, attention groups ≤16 | 139,264 | 428.36 | 54.19 | 74.37 s | 8/8 |
+| Larger cache, all experts on GPU | 145,408 | 410.92 | 52.22 | 74.52 s | 8/8 |
+
+The control gained 0.43% in warm throughput over 275 W. With 24 rows the model made 98 restored target calls versus 107 for the control. It split attention on 56 calls and never exceeded 16 rows per group. The difference across all four waves was only 12 ms. Individual tasks moved in opposite directions.
+
+| Warm task | 16 rows at 300 W, tok/s | 24 rows at 300 W, tok/s |
+|---|---:|---:|
+| Cached recall | 383.04 | 346.84 |
+| Corrected fact | 280.19 | 251.28 |
+| New edit | 419.16 | 443.11 |
+| Repeated edit | 557.48 | 598.57 |
+
+The 300 W control reached 1,125.58 tok/s on the separate **short** edit wave. None of these trials sustained 1,000 tok/s across long-history follow-ups.
+
+### Why short code scores moved
+
+All runs passed the other 16 short checks. The 167,936-position run moved 264,110,080 bytes of expert weights off GPU. Despite the different host, all eight short code response hashes and per-worker speculative round counts matched the Founders Edition reference. The failing response at zero-based index 2 stopped normally, but the Python parser reported a syntax error on line 14 after removing Markdown fences. The two 275 W failures at indices 2 and 6 have different hashes and no saved parse diagnostics.
+
+All four runs with GPU-resident experts at 300 W matched each other on all eight code hashes and speculative round counts. All short code requests started with zero cached tokens. Expert placement affects the draft policy. The 275 W and 300 W controls produced different code with all experts on the GPU, so placement alone cannot explain all observations. We cannot attribute the improvement to wattage. The code grader checks the function structure, name, docstring and presence of a return. It does not execute the function. These results do not establish general quality parity.
+
+The matched 145,408-position cache raised the final reported resident hit rate from 89.60% to 90.17%, yet warm throughput fell 3.75%. Its trace had 64 steps with batch speculation disabled, compared with zero for the control. This complicates attributing the speed difference to cache size alone.
+
+The 300 W cache trials used the 16-row binary. Additional experimental executable SHA-256 values follow.
+
+| Build | SHA-256 |
+|---|---|
+| Reverse short slices | `0b9633ea9c92f4f6095441f397ce78f32ba9c0c32b0ec7512cae68ff5d6f372f` |
+| 24 rows | `9e0bc88f25bf59db19346fd35379480d665274ada6cd5794ea9bc0b0c85d9d14` |
 
 ## Research configuration and credit
 
 Built on [Sfumato AI's Seppia v0.8.5](https://github.com/sfumato-ai/seppia/releases/tag/v0.8.5) with Qwen4-35B-A3B UD-IQ4_XS and hybrid DFlash2. See [model, drafter and upstream credits](README.md#upstream-credits-and-our-changes). [HorizonKV](https://github.com/ashhart/HKV) informed the investigation. These measurements use a modified Seppia resident cache backed by host RAM with disk KV disabled. They do not benchmark HorizonKV itself.
 
-Our experimental changes include host checkpoints for target and draft state, packed restored prompt work, adaptive row allocation and bounded attention groups. CUDA 13.2, SM86, graphs disabled, INT8 KV, dense and drafter settings, host embeddings, 2,048-token prefill chunks, seven draft positions, eight slots, 1,048,576 logical positions, 139,264 resident positions, eight host endpoints and one reserved device checkpoint. Each synthetic history used 130,558 initial tokens within a 131,072 budget. Greedy long requests used seed 8110 plus worker index. Short requests were unseeded. No generated code or mock actions ran.
+Our experimental changes include host checkpoints for target and draft state, packed restored prompt work, adaptive row allocation and bounded attention groups. CUDA 13.2, SM86, graphs disabled, INT8 KV, dense and drafter settings, host embeddings, 2,048-token prefill chunks, seven draft positions, eight slots, 1,048,576 logical positions, 139,264 resident positions unless specified, eight host endpoints and one reserved device checkpoint. Each synthetic history used 130,558 initial tokens within a 131,072 budget. Greedy long requests used seed 8110 plus worker index. Short requests were unseeded. No generated code or mock actions ran.
 
 Research binary SHA-256 values are listed below for matching archived runs. These experimental patches are outside the [stock and queued launchers](SWARM.md). The launchers alone cannot reproduce these rows.
 

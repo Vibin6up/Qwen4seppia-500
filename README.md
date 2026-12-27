@@ -16,6 +16,8 @@ We assembled the single-stream experiment on top of [Sfumato AI’s Seppia](http
 
 The faster system also had a different CPU, memory and card. It missed one additional short coding check. [See the PCIe measurements, limitations and experimental configuration](PCIE.md). This research build differs from both public launchers below. The 1,117 tok/s result used short prompts.
 
+**300 W follow-up.** The same 16-row build reached 426.91 warm tok/s. A 24-row variant reached **428.36 tok/s**, averaging 54.19 per worker. Both passed 40/40 long and 24/24 short checks. The 24-row version saved only 12 ms across all four waves, with faster edits and slower recall and corrections. We also found that the two systems above differed in expert placement. [See the cache tests and coding investigation](PCIE.md#what-changed-at-300-w-on-the-asus).
+
 ## Long histories at 310 W
 
 **We did it! Eight 128K agents on a single RTX 3090!** 🚀❤️
