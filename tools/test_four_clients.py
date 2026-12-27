@@ -54,6 +54,14 @@ class FourClients(unittest.TestCase):
         for task in ("read", "correct", "edit"):
             self.assertEqual(example(0, task, "solo256"), example(0, task, "four"))
 
+    def test_single_agent_extrapolation(self):
+        self.check_layout("solo2m", 1,
+                          "c57d73ae5b3027179afdd833be55793ada8069bad4702778ced2d1fc15fce3d0",
+                          direct_edit=True)
+        self.check_layout("solo3m", 1,
+                          "a32916c4a4939bb380b6ec549c4903e8125daf6baa3731539b9095375d63cfc3",
+                          direct_edit=True)
+
     def test_direct_edit_preserves_payload(self):
         for layout, count, fingerprint in (
             ("solo1m", 1, "54531bed71ab8e116077b65c1ed742bd8580610f0a6638f8a043506c024a6553"),

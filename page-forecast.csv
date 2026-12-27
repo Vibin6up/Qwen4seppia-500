@@ -1,0 +1,6 @@
+policy,calls,guesses,hits,eligible_misses,precision_pct,covered_pct,extra_MB,ideal_hidden_ms
+agreement>=2,945,106103,29613,764390,27.91,3.87,1331.54,19.5
+agreement>=3,945,86549,28068,764390,32.43,3.67,1018.04,18.48
+layer-vote,945,120933,30753,764390,25.43,4.02,1569.85,20.25
+previous-only,945,120933,19971,764390,16.51,2.61,1757.55,13.15
+vote+decay,945,120933,32452,764390,26.83,4.25,1540.28,21.37

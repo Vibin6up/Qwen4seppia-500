@@ -12,6 +12,18 @@ We assembled the single-stream experiment on top of [Sfumato AI’s Seppia](http
 
 All three rates include the wait for first text. The short tests used stock Seppia and a shared 128K pool. The long test used an experimental build and a 1,048,576-token pool with checkpoints in system RAM. The workloads have different scoring rules.
 
+## Single-agent 2M and 3M experiments at 275 W
+
+One ASUS Turbo RTX 3090 processed **3,145,217 input tokens in a single request** using an INT8 KV mirror in host RAM. These synthetic probes exceed Qwen4's declared 1,048,576 positions. Each run checked three embedded records, a correction and exact edits. They do not establish general accuracy beyond the declared range.
+
+| Single-agent budget | Initial input | First answer | Warm tok/s | Warm first text p50 | Checks |
+|---|---:|---:|---:|---:|---:|
+| 1M | 1,048,076 | 6m 27.5s | 171.83 | 90 ms | 8/8 |
+| 2M | 2,096,640 | 20m 07s | **156.97** | 140 ms | 8/8 |
+| 3M | 3,145,217 | 49m 15s | **96.95** | 216 ms | 8/8 |
+
+Each warm rate includes dispatch and first text across four follow-ups. All eight new follow-ups reused their checkpoints. The 3M run had 349 MiB free VRAM at its lowest sample and a smaller speculative decoding layout. [Timing details and forecast replay](LONG-CONTEXT.md#single-agent-extrapolation)
+
 ## Two million tokens across active agents at 275 W
 
 One 24 GiB ASUS Turbo RTX 3090 ran **two 1M histories** or **four 512K histories** with Qwen4-35B-A3B UD-IQ4_XS. We used a shared 2,097,152-token pool and kept all experts on the GPU. Each agent stayed inside the model's declared context. Initial loading was staggered. Every active agent streamed at the same time on each warm task.

@@ -64,9 +64,9 @@ We built on [Sfumato AI’s Seppia v0.8.5](https://github.com/sfumato-ai/seppia/
 
 ## What fits in RAM?
 
-During SOLO148 the lowest sampled host memory available was 27.05 GiB and at least 1,343 MiB of VRAM was free at the sampled times. The model metadata and the SOLO148 server specify **1,048,576 positions**. The larger trials use two or four independent histories with a larger shared pool. Our INT8 mirror uses ten attention layers with two KV heads each. Per head it stores 256 key bytes, 256 value bytes and 32 bytes of scales. That gives 10,880 bytes per token, or **10.625 GiB per 1,048,576 positions**. The GPU also keeps a growing index, about 320 MiB at that size, in addition to its resident window.
+During SOLO148 the lowest sampled host memory available was 27.05 GiB and at least 1,343 MiB of VRAM was free at the sampled times. The model metadata and the SOLO148 server specify **1,048,576 positions**. PAIR150 and QUAD151 use independent histories in a larger shared pool. Our INT8 mirror uses ten attention layers with two KV heads each. Per head it stores 256 key bytes, 256 value bytes and 32 bytes of scales. That gives 10,880 bytes per token, or **10.625 GiB per 1,048,576 positions**. The GPU also keeps a growing index, about 320 MiB at that size, in addition to its resident window.
 
-On this host, Linux exposed 58.71 GiB. Seppia’s default Linux pinned-memory ceiling was about 44.03 GiB. The per-layer embedding table and drafter account for about 10.73 and 0.125 GiB respectively. Even if every remaining pinned byte were available to the mirror, that would buy at most about **3.27 million total positions** in 8,192-token slabs. Allowing 2 GiB for other pinned allocations gives about 3.07 million. These are storage estimates across all agents. They assume sufficient VRAM, unchanged cache layout and available host memory. We did not test longer positions than the model declares.
+On this host, Linux exposed 58.71 GiB. Seppia’s default Linux pinned-memory ceiling was about 44.03 GiB. The per-layer embedding table and drafter account for about 10.73 and 0.125 GiB respectively. Even if every remaining pinned byte were available to the mirror, that would buy at most about **3.27 million total positions** in 8,192-token slabs. Allowing 2 GiB for other pinned allocations gives about 3.07 million. These are storage estimates across all agents. They assume sufficient VRAM, unchanged cache layout and available host memory. The later single-agent trials below test positions beyond this declared length.
 
 For the calculation see Seppia v0.8.5’s [host pin limit](https://github.com/sfumato-ai/seppia/blob/v0.8.5/include/seppia/types.h), [planning rules](https://github.com/sfumato-ai/seppia/blob/v0.8.5/src/gpu/memory_plan.cpp), [INT8 storage](https://github.com/sfumato-ai/seppia/blob/v0.8.5/src/kernels/attn/gqa_qsa.h) and [Qwen4 index layout](https://github.com/sfumato-ai/seppia/blob/v0.8.5/src/models/qwen4/arch.h).
 
@@ -90,3 +90,41 @@ python3 -m unittest discover -s tools -p test_four_clients.py
 ```
 
 Use the tasks `read`, `read`, `correct`, `edit`, `edit` in order. Solo layouts use 17,039, 33,423 and 66,191 filler rows. Client A in the four-agent layout supplies the 256K control. For multiple agents use `four` with A–D or `eight` with A–H. These older layouts retain their original request defaults. The active-agent tests used reasoning effort `off`, temperature zero, seed 8110 plus zero-based worker index and up to 192 output tokens. One mock tool warmup and three short tasks preceded the cold load. All short requests were unseeded.
+
+## Single-agent extrapolation
+
+SOLO152 and SOLO153B used one active stream and the direct edit wording from LABEL149. The model, seed, targets and byte comparisons stayed fixed. We increased filler to 129,860 and 191,541 rows and set both `--ctx` and `--max-model-len` to 2,097,152 or 3,145,728. No position scaling or model edits. Keep 139,264 resident KV positions, one device checkpoint, four pool slots, hybrid DFlash2 cap 7, 2,048-token prefill chunks and the INT8 host mirror. All experts stayed on the GPU.
+
+| Trial | Cold wall (s) | Warm wall (s) | Worker tok/s | Wall tok/s | Median first text | Recall | Correction | Edit | Repeat |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| SOLO152 | 1207.23 | 1.210413 | 166.16 | 156.97 | 140.01 ms | 118.00 | 70.97 | 180.42 | 257.89 |
+| SOLO153B | 2954.59 | 1.959859 | 105.86 | 96.95 | 216.45 ms | 55.89 | 52.32 | 110.42 | 165.58 |
+
+The last four columns are wall tok/s. The worker clock starts after constructing the request. The wall clock includes request construction and streaming. Each run returned 190 tokens across the four warm tasks and matched all five long targets and three short controls. A single run on a repetitive log is a narrow check. Real coding, long output and diverse documents remain untested at these lengths.
+
+SOLO153 stopped before loading when the planner chose two neural slots and 112 verification rows instead of four and 128. SOLO153B checked the exact new layout and allowed 55 minutes for the cold reply. This layout change complicates comparisons by length. The 3M mirror requires 31.875 GiB of host memory plus an estimated 960 MiB device index. Minimum available system RAM was 17,560 MiB at 2M and 8,508 MiB at 3M. VRAM minima were 903 and 349 MiB. Across both runs, core, hotspot and hottest memory chip peaked at 68, 82 and 78 °C. One software thermal flag was sampled at 2M. NVIDIA reported zero accumulated thermal slowdown at each handback.
+
+Generate the synthetic messages or add `--body` for an offline request body. The generator sends nothing.
+
+```bash
+python3 tools/four_clients.py A edit --layout solo2m --direct-edit
+python3 tools/four_clients.py A edit --layout solo3m --direct-edit
+```
+
+## Forecasting KV pages
+
+[grdi1’s expert forecasting work](https://github.com/grdi1/moe-expert-forecast) inspired an offline cache experiment. Their [measurements](https://github.com/grdi1/moe-expert-forecast/blob/main/docs/RESULTS.md) concern expert weights moving from host memory. Our experts already fit on device, so we tried predicting KV demand instead. We used no pretrained forecaster or upstream engine changes.
+
+Across 945 eligible eight-agent layer calls, we ranked up to 128 absent pages requested by the preceding layer. The baseline used a fixed hash order. We added votes from earlier layers of the same step and two decayed scores from prior calls to the same layer. The [CPU replay](tools/page_forecast.py) takes a local numeric CACHE131 engine trace. Raw traces are excluded. See [aggregate results](page-forecast.csv).
+
+| Policy | Useful / staged | Precision | Eligible misses covered |
+|---|---:|---:|---:|
+| Previous layer only | 19,971 / 120,933 | 16.51% | 2.61% |
+| Layer votes and two decays | 32,452 / 120,933 | 26.83% | 4.25% |
+| Require three agreeing layers | 28,068 / 86,549 | 32.43% | 3.67% |
+
+Recorded cache maps remain fixed. The replay cannot measure feedback from evictions or actual overlap. At average traced copy cost the 12,481 extra correct predictions could hide about 8 ms before ranking costs. Reaching 1,000 tok/s on the eight-agent warm test requires saving about 2,024 ms. Prioritize the prompt tail and batched generation alongside traffic reduction.
+
+### Untested layouts
+
+A shared 3,145,728-position pool could be split into four 786,432-position histories or eight 393,216-position histories. A power curve between neighboring single-client cold measurements multiplied by worker count gives roughly 16 and 10 minutes to fill them respectively. These are planning estimates. Check slot capacity and checkpoint reuse before drawing any concurrency conclusions.

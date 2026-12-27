@@ -5,7 +5,8 @@ import json
 
 
 # Extended layouts keep the four-client codes and change only the filler length.
-SOLO_ROWS = {"solo256": 17039, "solo512": 33423, "solo1m": 66191}
+SOLO_ROWS = {"solo256": 17039, "solo512": 33423, "solo1m": 66191,
+             "solo2m": 129860, "solo3m": 191541}
 EXTENDED_ROWS = {**SOLO_ROWS, "pair1m": 66191, "quad512": 33423}
 LAYOUTS = {"pair1m": "AB", "quad512": "ABCD",
            "four": "ABCD", "eight": "ABCDEFGH", "mixed": "ABCDEF",
