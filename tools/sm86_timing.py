@@ -1,6 +1,7 @@
 """Read synthetic eight-worker measurements without loading a model."""
 import argparse
 from collections import Counter
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -51,7 +52,9 @@ def timeline(lines):
     return [stages(seq) for seq in events.values()]
 
 
-def analyze(lines, trace=None):
+def analyze(lines, trace=None, *, budget=131072):
+    if budget not in (4096,32768,131072):
+        raise ValueError("unrecognized prompt budget")
     groups = [json.loads(line) for line in lines]
     if [x.get('task') for x in groups] != ['warmup', *SHORT, *LONG, None]:
         raise ValueError('incomplete benchmark')
@@ -61,7 +64,7 @@ def analyze(lines, trace=None):
         task, rows = group['task'], group['rows']
         if sorted(r['i'] for r in rows) != list(range(8)):
             raise ValueError('expected exactly eight independent responses')
-        validate(PROFILES['eight'],task,rows)
+        validate(replace(PROFILES['eight'],budget=budget),task,rows)
         firsts = [r['first']-r['start'] for r in rows]
         ends = [r['end']-r['start'] for r in rows]
         if not all(0 <= r['start'] <= r['first'] <= r['last'] <= r['end'] for r in rows):
@@ -122,12 +125,13 @@ def main():
     ap.add_argument('rates',type=Path)
     ap.add_argument('--engine',type=Path)
     ap.add_argument('--against',type=Path)
+    ap.add_argument('--budget',type=int,choices=(4096,32768,131072),default=131072)
     args=ap.parse_args()
     data=args.rates.read_text().splitlines()
-    result=analyze(data,args.engine.read_text().splitlines() if args.engine else None)
+    result=analyze(data,args.engine.read_text().splitlines() if args.engine else None,budget=args.budget)
     if args.against:
         prior=args.against.read_text().splitlines()
-        analyze(prior)
+        analyze(prior,budget=args.budget)
         result['changed']=pairs(prior,data)
     print(json.dumps(result,indent=2))
 
