@@ -37,3 +37,19 @@ class Compare(unittest.TestCase):
             return json.dumps(c.example(185,1,0)[1]),dict(nt=12,prompt=32248,finish='stop')
         with self.assertRaisesRegex(RuntimeError,'worker marker'):
             c.run(io.StringIO(),1,32768,other)
+
+    def test_engine_fields(self):
+        import threading
+        messages=[dict(role='user',content='test')]
+        calls=[]
+        class Stop(Exception):
+            pass
+        def record(req,timeout):
+            calls.append(json.loads(req.data))
+            raise Stop
+        with patch.object(c.b.local,'open',record):
+            for engine,expected in [('seppia','off'),('tensorfold','none')]:
+                with self.assertRaises(Stop):
+                    c.chat(messages,192,threading.Barrier(1),engine=engine)
+                self.assertEqual(calls[-1].pop('reasoning_effort'),expected)
+            self.assertEqual(calls[0],calls[1])

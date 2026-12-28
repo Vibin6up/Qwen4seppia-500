@@ -17,11 +17,12 @@ def prepare(i,task,size):
     return scale.truncate(messages,LEN[size]),want
 
 
-def chat(messages,cap,gate):
-    # Keep the same OpenAI payload and gather real client timestamps on both servers.
+def chat(messages,cap,gate,*,engine="seppia"):
+    # Both servers use non-thinking. Their wire spellings differ.
+    effort={"seppia":"off","tensorfold":"none"}[engine]
     from urllib.request import Request
     opts=dict(model=b.MODEL,messages=messages,temperature=0,max_tokens=cap,
-              stream=True,stream_options=dict(include_usage=True),reasoning_effort='off')
+              stream=True,stream_options=dict(include_usage=True),reasoning_effort=effort)
     req=Request(b.url+'chat/completions',json.dumps(opts).encode(),
                 {'Content-Type':'application/json'})
     gate.wait(timeout=45)

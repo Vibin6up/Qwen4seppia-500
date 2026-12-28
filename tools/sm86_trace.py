@@ -16,12 +16,17 @@ FILES = {
 }
 
 
-def trace(root, names, pool, out, pages=False):
+def trace(root, names, pool, out, pages=False, routes=False):
     os.environ['CUDA_VISIBLE_DEVICES']=''
     out.mkdir(parents=True)
     table=json.loads((root/'compile_commands.json').read_text())
     patch=Path(__file__).resolve().parents[1]/'patches'/('pages179.patch' if pages else 'trace161.patch')
     files={'models/common/kv_resident.cpp':FILES['models/common/kv_resident.cpp']} if pages else FILES
+    if routes:
+        if pages:
+            raise ValueError('separate trace builds required')
+        patch=patch.with_name('routes176.patch')
+        files={k:v for k,v in FILES.items() if 'kv_resident' not in k}
     for file in files:
         dest=out/'src'/file
         dest.parent.mkdir(exist_ok=True,parents=True)
@@ -69,8 +74,9 @@ def trace(root, names, pool, out, pages=False):
 
 if __name__=='__main__':
     ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--routes',action='store_true')
     ap.add_argument('--pages',action='store_true')
     for arg in ('root','names','pool','out'):
         ap.add_argument(arg,type=Path)
     a=ap.parse_args()
-    trace(a.root.resolve(),a.names.resolve(),a.pool.resolve(),a.out.resolve(),a.pages)
+    trace(a.root.resolve(),a.names.resolve(),a.pool.resolve(),a.out.resolve(),a.pages,a.routes)
