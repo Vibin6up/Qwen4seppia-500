@@ -16,17 +16,18 @@ FILES = {
 }
 
 
-def trace(root, names, pool, out):
+def trace(root, names, pool, out, pages=False):
     os.environ['CUDA_VISIBLE_DEVICES']=''
     out.mkdir(parents=True)
     table=json.loads((root/'compile_commands.json').read_text())
-    patch=Path(__file__).resolve().parents[1]/'patches/trace161.patch'
-    for file in FILES:
+    patch=Path(__file__).resolve().parents[1]/'patches'/('pages179.patch' if pages else 'trace161.patch')
+    files={'models/common/kv_resident.cpp':FILES['models/common/kv_resident.cpp']} if pages else FILES
+    for file in files:
         dest=out/'src'/file
         dest.parent.mkdir(exist_ok=True,parents=True)
         shutil.copyfile(root.parent/'source/src'/file,dest)
     sp.run(['patch','--batch','--fuzz=0','-p1','-i',patch],cwd=out,check=True)
-    for file,archive in FILES.items():
+    for file,archive in files.items():
         item,=[x for x in table if x['file'].endswith('/src/'+file)]
         obj=out/(Path(file).name+'.o')
         args=shlex.split(item['command'])
@@ -60,7 +61,7 @@ def trace(root, names, pool, out):
     for lib in (*FILES.values(),DENSE):
         if cmd.count(lib)!=1:
             raise ValueError('unexpected library count '+lib)
-        cmd[cmd.index(lib)]=str((names/'base' if lib==DENSE else out)/lib)
+        cmd[cmd.index(lib)]=str((names/'base' if lib==DENSE else out if lib in files.values() else pool if lib==ENGINE else root)/lib)
     cmd[cmd.index('-o')+1]=str(out/'trace')
     cmd=['-Wl,--dependency-file='+str(out/'trace.d') if x.startswith('-Wl,--dependency-file=') else x for x in cmd]
     sp.run(cmd,cwd=root,check=True)
@@ -68,7 +69,8 @@ def trace(root, names, pool, out):
 
 if __name__=='__main__':
     ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--pages',action='store_true')
     for arg in ('root','names','pool','out'):
         ap.add_argument(arg,type=Path)
     a=ap.parse_args()
-    trace(a.root.resolve(),a.names.resolve(),a.pool.resolve(),a.out.resolve())
+    trace(a.root.resolve(),a.names.resolve(),a.pool.resolve(),a.out.resolve(),a.pages)

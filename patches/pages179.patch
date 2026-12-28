@@ -1,0 +1,84 @@
+--- a/src/models/common/kv_resident.cpp
++++ b/src/models/common/kv_resident.cpp
+@@ -1,3 +1,6 @@
++#include <cstdio>
++#include <string>
++#include <vector>
+ namespace seppia {
+ inline thread_local unsigned long long cycle134=0;
+ inline thread_local bool active134=false;
+@@ -445,6 +448,17 @@
+     SEPPIA_CHECK(active_, "kv_resident::resolve_and_copy: inactive");
+     wait_d2h_on_compute(compute_stream);
+     const kernels::attn::KvResidentMap& m = map(layer);
++    std::vector<int32_t> before;
++    cudaEvent_t begin{}, end{};
++    auto get131 = [&](auto &dest, const auto *src, int n) {
++        dest.resize(n);
++        CUDA_CHECK(cudaMemcpyAsync(dest.data(),src,n*sizeof(*src),cudaMemcpyDeviceToHost,compute_stream));
++    };
++    if (active134) {
++        get131(before,m.slot_to_hpid,m.resident_pages);
++        CUDA_CHECK(cudaEventCreate(&begin));
++        CUDA_CHECK(cudaEventCreate(&end));
++    }
+     kernels::attn::kv_resident_resolve(
+         {.map = m,
+          .slots_dev = slots_dev,
+@@ -470,9 +484,56 @@
+     static thread_local int expected134=-1;
+     static thread_local const void* tag134=nullptr;
+     const bool use=active134 && prev134==cycle134 && expected134==layer && tag134==m.used_bits;
++    if (active134) CUDA_CHECK(cudaEventRecord(begin,compute_stream));
+     if(expected134>=0) join134.wait(compute_stream);
+     expected134=-1;
+     kernels::attn::consume134(cp,compute_stream,use);
++    if (active134) {
++        CUDA_CHECK(cudaEventRecord(end,compute_stream));
++        std::vector<uint32_t> ep,pinned,miss,hand,bits;
++        std::vector<int32_t> after;
++        std::vector<kernels::SlotInput> slots;
++        get131(after,m.slot_to_hpid,m.resident_pages);
++        get131(ep,m.step_epoch,1);
++        get131(pinned,m.slot_pin_epoch,m.resident_pages);
++        get131(miss,m.miss_count,1);
++        get131(hand,m.clock_hand,1);
++        get131(bits,m.used_bits,(m.resident_pages+31)/32);
++        get131(slots,slots_dev,bucket_slots);
++        CUDA_CHECK(cudaStreamSynchronize(compute_stream));
++        float ms=0;
++        CUDA_CHECK(cudaEventElapsedTime(&ms,begin,end));
++        CUDA_CHECK(cudaEventDestroy(begin));
++        CUDA_CHECK(cudaEventDestroy(end));
++        std::vector<std::vector<int32_t>> bt(bucket_slots);
++        for(int j=0;j<bucket_slots;j++) {
++            const auto s=slots[j];
++            if(s.slot_id<0 || s.slot_id>=8) continue;
++            const int n=std::min(max_pages_per_slot,(s.seq_tokens+s.draft_tokens+16)/16);
++            if(n>0) get131(bt[j],block_tables+int64_t(s.slot_id)*max_pages_per_slot,n);
++        }
++        CUDA_CHECK(cudaStreamSynchronize(compute_stream));
++        std::vector<int> owner(m.reserved_max_pages,0);
++        std::string out;
++        auto emit=[&](int v){ out+=std::to_string(v);out+=' '; };
++        emit(layer);emit(ep[0]);emit(miss[0]);emit(hand[0]);emit(int(ms*1000000));emit(bucket_slots);
++        for(int j=0;j<bucket_slots;j++) {
++            const auto s=slots[j];
++            emit(s.slot_id);emit(s.seq_tokens);emit(s.draft_tokens);
++            for(int h:bt[j]) if(h>=0 && h<m.reserved_max_pages) owner[h]|=1<<s.slot_id;
++        }
++        emit(m.resident_pages);
++        for(int i=0;i<m.resident_pages;++i){
++            const int h=after[i];
++            emit(before[i]);emit(h);
++            emit((h>=0 && h<m.reserved_max_pages ? owner[h]*4 : 0)
++                +2*int(pinned[i]==ep[0])+int((bits[i>>5]>>(i&31))&1u));
++        }
++        auto* f = std::fopen("cache179.log","a");
++        SEPPIA_CHECK(f != nullptr, "page trace open failed");
++        const int written = std::fprintf(f,"cache131 %s\n",out.c_str());
++        SEPPIA_CHECK(std::fclose(f) == 0 && written > 0, "page trace failed");
++    }
+     if(active134 && bucket_slots>0 && bucket_slots<=8 && selected_blocks && top_blocks>0 &&
+        read_only_verify && layer+1<num_layers() && sparse_block_tokens_>0 && 16%sparse_block_tokens_==0) {
+         auto next=cp;
