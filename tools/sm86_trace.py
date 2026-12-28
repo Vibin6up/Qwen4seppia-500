@@ -16,7 +16,7 @@ FILES = {
 }
 
 
-def trace(root, names, pool, out, pages=False, routes=False):
+def trace(root, names, pool, out, pages=False, routes=False, union24=False):
     os.environ['CUDA_VISIBLE_DEVICES']=''
     out.mkdir(parents=True)
     table=json.loads((root/'compile_commands.json').read_text())
@@ -27,6 +27,13 @@ def trace(root, names, pool, out, pages=False, routes=False):
             raise ValueError('separate trace builds required')
         patch=patch.with_name('routes176.patch')
         files={k:v for k,v in FILES.items() if 'kv_resident' not in k}
+    if union24:
+        if pages or routes:
+            raise ValueError('independent union24 build only')
+        patch=patch.with_name('union24.patch')
+        files={**FILES,'kernels/attn/kv_resident.cu':'libseppia_kernels_attn.a'}
+        (out/'src').mkdir()
+        shutil.copyfile(patch.with_name('union24.h'),out/'src/union24.h')
     for file in files:
         dest=out/'src'/file
         dest.parent.mkdir(exist_ok=True,parents=True)
@@ -63,7 +70,7 @@ def trace(root, names, pool, out, pages=False, routes=False):
     if cmd[:2]!=[':', '&&'] or cmd[-2:]!=['&&',':']:
         raise ValueError('unexpected link rule')
     cmd=cmd[2:-2]
-    for lib in (*FILES.values(),DENSE):
+    for lib in (*{**FILES,**files}.values(),DENSE):
         if cmd.count(lib)!=1:
             raise ValueError('unexpected library count '+lib)
         cmd[cmd.index(lib)]=str((names/'base' if lib==DENSE else out if lib in files.values() else pool if lib==ENGINE else root)/lib)
@@ -74,9 +81,10 @@ def trace(root, names, pool, out, pages=False, routes=False):
 
 if __name__=='__main__':
     ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--union24',action='store_true')
     ap.add_argument('--routes',action='store_true')
     ap.add_argument('--pages',action='store_true')
     for arg in ('root','names','pool','out'):
         ap.add_argument(arg,type=Path)
     a=ap.parse_args()
-    trace(a.root.resolve(),a.names.resolve(),a.pool.resolve(),a.out.resolve(),a.pages,a.routes)
+    trace(a.root.resolve(),a.names.resolve(),a.pool.resolve(),a.out.resolve(),a.pages,a.routes,a.union24)

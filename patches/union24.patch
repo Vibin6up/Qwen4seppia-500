@@ -1,0 +1,232 @@
+--- a/src/engine/loop_decode.cpp
++++ b/src/engine/loop_decode.cpp
+@@ -27,6 +27,9 @@
+ #include <tuple>
+ #include <utility>
+ #include <vector>
++
++#include "kernels/attn/kv_resident.h"
++#include "union24.h"
+ 
+ namespace seppia::engine {
+ namespace {
+@@ -1531,6 +1534,7 @@
+         SEPPIA_CHECK(pool.is_active && pool.resident_pages >= 8704 && page_tokens == 16,
+                      "restored window requires calibrated INT8 page layout");
+         row_limit = std::min(16, pool.resident_pages / 514);
++        if (active_decode_count == 8 && row_limit == 16) row_limit = 24;
+         SEPPIA_CHECK(row_limit >= active_decode_count, "insufficient resident rows");
+     }
+     const int max_verify_rows = models::floor_verify_bucket_rows(
+@@ -2200,6 +2204,13 @@
+     }
+     ++cycle134;
+     active134=bounded_restore && !warm_graph;
++    auto& union24 = experiment::plan;
++    union24 = {};
++    if (active134 && row_cursor > 16) {
++        SEPPIA_CHECK(!used_batch_tree && active_decode_count == 8 &&
++                     union24.setup(slot_inputs, active_decode_count, row_cursor, 16),
++                     "invalid restored chain layout");
++    }
+     const models::BatchResult batch_result = runtime_.step_batch(models::BatchRequest{
+         .bucket_slots = bucket_slots,
+         .verify_bucket_rows = verify_bucket_rows,
+@@ -2216,6 +2227,14 @@
+         .record_taps = record_taps,
+         .allow_graph = !restored_batch || warm_graph,
+     });
++    if (union24.active) {
++        SEPPIA_CHECK(union24.calls == 10 && union24.launches ==
++                  union24.united + (10-union24.united)*union24.groups,
++                  "unexpected number of sparse layers or attention launches");
++        std::fprintf(stderr,"union24 rows=%d united=%d launches=%d peak_bound=%d\n",
++                     union24.total, union24.united, union24.launches, union24.peak);
++        union24 = {};
++    }
+     active134=false;
+     const auto step_t1 = now();
+     double gate_step_ms = 0.0;
+--- a/src/models/qwen4/forward.cpp
++++ b/src/models/qwen4/forward.cpp
+@@ -31,6 +31,9 @@
+ #include <initializer_list>
+ #include <optional>
+ #include <vector>
++
++#include "kernels/attn/kv_resident.h"
++#include "union24.h"
+ 
+ namespace seppia::models::qwen4 {
+ namespace {
+@@ -740,31 +743,61 @@
+              .selected_blocks = sel_blocks.data, .selected_counts = nullptr, .sort_output = false},
+             c.stream);
+     }
+-    if (st.kv_resident.is_active()) {
+-        st.kv_resident.resolve_and_copy(
+-            full_idx, bs.slots_dev, bs.bucket_slots, st.dev_block_tables, st.max_pages_per_slot,
+-            use_sparse ? sel_blocks.data : nullptr, use_sparse ? d.top_blocks : 0, true,
+-            st.kv_k[full_idx], st.kv_v[full_idx], st.kv_aux[full_idx], c.stream);
+-    }
+-    return kernels::attn::gqa_decode_paged(
+-        {.q = q, .gate = gate_ptr, .gate_head_stride = gate_hs, .gate_row_stride = gate_rs,
+-         .format = st.kv_fmt, .k_cache = st.kv_k[full_idx], .v_cache = st.kv_v[full_idx],
+-         .aux_cache = st.kv_aux[full_idx], .k_page_stride_bytes = st.kv_k_page_stride,
+-         .v_page_stride_bytes = st.kv_v_page_stride, .aux_page_stride_bytes = st.kv_aux_page_stride,
+-         .k_sink_base = st.kv_k_sink[full_idx], .v_sink_base = st.kv_v_sink[full_idx],
+-         .sink_slot_stride_bytes = st.sink_slot_stride, .k_win_base = st.kv_k_win[full_idx],
+-         .v_win_base = st.kv_v_win[full_idx], .win_slot_stride_bytes = st.win_slot_stride,
+-         .seal_kv_stash = seal_stash, .block_tables = st.dev_block_tables,
+-         .max_pages_per_slot = st.max_pages_per_slot, .slots_dev = bs.slots_dev,
+-         .slot_trees = bs.slot_trees_dev, .bucket_slots = bs.bucket_slots, .max_rows = tokens,
+-         .max_slot_m = tokens, .selected_blocks = use_sparse ? sel_blocks.data : nullptr,
+-         .top_blocks = use_sparse ? d.top_blocks : 0, .compress_ratio = d.idx_ratio,
+-         .budget_tokens = d.idx_budget, .read_only_verify = true, .scratch = dec_ws.data,
+-         .scratch_bytes = dec_ws.bytes, .out = attn_out, .q8_qs = q8_qs, .q8_ds = q8_ds,
+-         .shape = shape, .sms = sms,
+-         .res_table = st.kv_resident.is_active() ? st.kv_resident.res_table(full_idx) : nullptr,
+-         .res_table_pages = st.kv_resident.is_active() ? st.kv_resident.max_pages() : 0},
+-        c.stream);
++    auto run_group = [&](int first, int width) {
++        const auto* slots = bs.slots_dev + first;
++        if (st.kv_resident.is_active()) {
++            st.kv_resident.resolve_and_copy(
++                full_idx, slots, width, st.dev_block_tables, st.max_pages_per_slot,
++                use_sparse ? sel_blocks.data : nullptr, use_sparse ? d.top_blocks : 0, true,
++                st.kv_k[full_idx], st.kv_v[full_idx], st.kv_aux[full_idx], c.stream);
++        }
++        return kernels::attn::gqa_decode_paged(
++            {.q = q, .gate = gate_ptr, .gate_head_stride = gate_hs, .gate_row_stride = gate_rs,
++             .format = st.kv_fmt, .k_cache = st.kv_k[full_idx], .v_cache = st.kv_v[full_idx],
++             .aux_cache = st.kv_aux[full_idx], .k_page_stride_bytes = st.kv_k_page_stride,
++             .v_page_stride_bytes = st.kv_v_page_stride, .aux_page_stride_bytes = st.kv_aux_page_stride,
++             .k_sink_base = st.kv_k_sink[full_idx], .v_sink_base = st.kv_v_sink[full_idx],
++             .sink_slot_stride_bytes = st.sink_slot_stride, .k_win_base = st.kv_k_win[full_idx],
++             .v_win_base = st.kv_v_win[full_idx], .win_slot_stride_bytes = st.win_slot_stride,
++             .seal_kv_stash = seal_stash, .block_tables = st.dev_block_tables,
++             .max_pages_per_slot = st.max_pages_per_slot, .slots_dev = slots,
++             .slot_trees = bs.slot_trees_dev, .bucket_slots = width, .max_rows = tokens,
++             .max_slot_m = tokens, .selected_blocks = use_sparse ? sel_blocks.data : nullptr,
++             .top_blocks = use_sparse ? d.top_blocks : 0, .compress_ratio = d.idx_ratio,
++             .budget_tokens = d.idx_budget, .read_only_verify = true, .scratch = dec_ws.data,
++             .scratch_bytes = dec_ws.bytes, .out = attn_out, .q8_qs = q8_qs, .q8_ds = q8_ds,
++             .shape = shape, .sms = sms,
++             .res_table = st.kv_resident.is_active() ? st.kv_resident.res_table(full_idx) : nullptr,
++             .res_table_pages = st.kv_resident.is_active() ? st.kv_resident.max_pages() : 0},
++            c.stream);
++    };
++    auto& plan = experiment::plan;
++    if (!plan.active) return run_group(0, bs.bucket_slots);
++    SEPPIA_CHECK(st.kv_resident.is_active() && use_sparse && !bs.slot_trees_dev &&
++                 plan.active == 8 && bs.bucket_slots == 8 && plan.total <= tokens &&
++                 tokens <= 24 && plan.groups > 0 && plan.max_tile <= 16 &&
++                 full_idx == plan.calls && d.idx_ratio == 4 && d.top_blocks > 0 &&
++                 d.top_blocks <= 512 && sel_ws.bytes >= 8*sizeof(int) && sel_ws.data,
++                 "invalid union24 attention layout");
++    ++plan.calls;
++    // Selection has completed on this stream. Its temporary workspace is now free.
++    const int bound = kernels::attn::page_bound24(bs.slots_dev, sel_blocks.data,
++        d.top_blocks, plan.active, plan.total, sel_ws.data, c.stream);
++    plan.peak = std::max(plan.peak, bound);
++    if (bound <= 8224) {
++        ++plan.united;
++        ++plan.launches;
++        return run_group(0, plan.active);
++    }
++    bool packed = false;
++    for (int i=0; i<plan.groups; ++i) {
++        const auto& group = plan.tiles[i];
++        const bool q8 = run_group(group.first, group.size);
++        SEPPIA_CHECK(i == 0 || q8 == packed, "mixed attention output formats");
++        packed = q8;
++        ++plan.launches;
++    }
++    return packed;
+ }
+ 
+ bool qsa_run_solo_seal_wide(nn::Ctx& c, const State& st, const LayerWeights& lw,
+--- a/src/models/common/kv_resident.cpp
++++ b/src/models/common/kv_resident.cpp
+@@ -19,6 +19,9 @@
+ #include <cstring>
+ #include <stdexcept>
+ #include <utility>
++
++#include "kernels/attn/kv_resident.h"
++#include "union24.h"
+ 
+ namespace seppia::kernels::attn {
+ void preview134(const KvResidentCopy&, const SlotInput*, int, const int32_t*, int, const int32_t*, int, int, Stream);
+@@ -445,6 +448,11 @@
+     SEPPIA_CHECK(active_, "kv_resident::resolve_and_copy: inactive");
+     wait_d2h_on_compute(compute_stream);
+     const kernels::attn::KvResidentMap& m = map(layer);
++    if (experiment::plan.active) {
++        SEPPIA_CHECK(m.max_misses >= 8224 && m.resident_pages >= 8704 &&
++                     sparse_block_tokens_ == 4 && top_blocks > 0 && top_blocks <= 512 &&
++                     selected_blocks && read_only_verify, "invalid union24 capacity");
++    }
+     kernels::attn::kv_resident_resolve(
+         {.map = m,
+          .slots_dev = slots_dev,
+--- a/src/kernels/attn/kv_resident.cu
++++ b/src/kernels/attn/kv_resident.cu
+@@ -676,6 +676,57 @@
+     auto cu_stream = static_cast<cudaStream_t>(stream);
+     CUDA_CHECK(pdl_launch(kv_resident_resolve_kernel, dim3(1), dim3(k_resolve_threads), 0,
+                           cu_stream, pdl_device_enabled(), args, blocks_per_page, 0u));
++}
++
++// Each CTA counts distinct logical pages for one slot, never merging across slots.
++// Four selected blocks per 16-token page. Charge full price beyond the bitmap.
++// Up to 3 remainder tokens plus at most 16 chain tokens can span 3 pages.
++__global__ void count24(const SlotInput* slots, const int* selected,
++                        int top, int rows, int* output) {
++    __shared__ unsigned seen[256];
++    __shared__ unsigned votes[256];
++    const int t=threadIdx.x;
++    const auto slot=slots[blockIdx.x];
++    if (slot.slot_id < 0 || slot.slot_id >= 8 || slot.seq_tokens < 65536 ||
++        slot.draft_tokens < 0 || slot.draft_tokens >= 16 || slot.offset_rows < 0 ||
++        slot.offset_rows + slot.draft_tokens >= rows) {
++        if (!t) output[blockIdx.x]=-1;
++        return;
++    }
++    seen[t]=0;
++    __syncthreads();
++    unsigned extra=0;
++    for (int j=t;j<(slot.draft_tokens+1)*top;j+=256) {
++        int block=selected[slot.offset_rows*top+j];
++        if (block<0) continue;
++        unsigned page=unsigned(block)/4;
++        if (page<8192) atomicOr(seen+(page>>5),1u<<(page&31));
++        else ++extra;
++    }
++    __syncthreads();
++    votes[t]=__popc(seen[t])+extra;
++    for (int hop=128; hop; hop>>=1) {
++        __syncthreads();
++        if (t<hop) votes[t]+=votes[t+hop];
++    }
++    if (!t) output[blockIdx.x]=int(votes[0])+3;
++}
++int page_bound24(const SlotInput* slots, const int* selected, int top,
++                 int n, int rows, void* scratch, Stream stream) {
++    SEPPIA_CHECK(n==8 && rows>16 && rows<=24 && slots && selected && scratch,
++                 "invalid count24 inputs");
++    int host[8]{};
++    auto cu=static_cast<cudaStream_t>(stream);
++    count24<<<n,256,0,cu>>>(slots,selected,top,rows,static_cast<int*>(scratch));
++    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(cudaMemcpyAsync(host,scratch,sizeof(host),cudaMemcpyDeviceToHost,cu));
++    CUDA_CHECK(cudaStreamSynchronize(cu));
++    int sum=0;
++    for(int value:host) {
++        SEPPIA_CHECK(value>=3 && value<=8195,"bad slot in count24");
++        sum+=value;
++    }
++    return sum;
+ }
+ 
+ __global__ void choose134(KvResidentMap map,const SlotInput* slots,const int32_t* tables,
