@@ -34,19 +34,30 @@ def variant(text):
     else launch.template operator()<0>();'''+text[b:]
 
 
-def build(root,pool,names,out):
+def double_buffer(text):
+    expected='51bcaaa5eb31a4dcfdba05355332ef6b806bd3268fabf634f1c872cc8c6ba677'
+    if hashlib.sha256(text.encode()).hexdigest()!=expected:
+        raise ValueError('wrong query scoring kernel')
+    return text.replace('constexpr int k_slot_tc_q_slots = 4;',
+                        'constexpr int k_slot_tc_q_slots = 2;')
+
+
+def build(root,pool,names,out,queries=False):
+    unit,kernel,count,edit,dest=(
+        ('qsa_select','qsa_score_slots_paged_tc_kernel',1,double_buffer,'queries') if queries else
+        ('kv_resident','kv_resident_copy_kernel',6,variant,'slab'))
     os.environ['CUDA_VISIBLE_DEVICES']=''
-    entry,=[x for x in json.loads((root/'compile_commands.json').read_text()) if x['file'].endswith('/attn/kv_resident.cu')]
+    entry,=[x for x in json.loads((root/'compile_commands.json').read_text()) if x['file'].endswith('/attn/'+unit+'.cu')]
     out.mkdir(parents=True)
-    src=out/'kv_resident.cu'
-    src.write_text(variant(Path(entry['file']).read_text()))
-    obj=out/'kv_resident.cu.o'
+    src=out/(unit+'.cu')
+    src.write_text(edit(Path(entry['file']).read_text()))
+    obj=out/(unit+'.cu.o')
     args=shlex.split(entry['command'])
     args[args.index('-o')+1]=str(obj)
     args[args.index(entry['file'])]=str(src)
     sp.run(args,check=True,cwd=root,env=dict(os.environ,TMPDIR=str(out)))
-    rows={k:v for k,v in inspect(obj).items() if 'kv_resident_copy_kernel' in k}
-    if len(rows)!=6 or any(v.get('LDL') or v.get('STL') or v['STACK'] for v in rows.values()):
+    rows={k:v for k,v in inspect(obj).items() if kernel in k}
+    if len(rows)!=count or any(v.get('LDL') or v.get('STL') or v['STACK'] for v in rows.values()):
         raise ValueError('unexpected compiler report')
     print(json.dumps(rows))
     shutil.copyfile(root/ATTN,out/ATTN)
@@ -61,8 +72,8 @@ def build(root,pool,names,out):
         if args.count(lib)!=1:
             raise ValueError('unexpected link inputs')
         args[args.index(lib)]=str(folder/lib)
-    args[args.index('-o')+1]=str(out/'slab')
-    args=['-Wl,--dependency-file='+str(out/'slab.d') if v.startswith('-Wl,--dependency-file=') else v for v in args]
+    args[args.index('-o')+1]=str(out/dest)
+    args=['-Wl,--dependency-file='+str(out/(dest+'.d')) if v.startswith('-Wl,--dependency-file=') else v for v in args]
     sp.run(args,cwd=root,check=True)
 
 
@@ -70,4 +81,7 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     for field in ('root','pool','names','out'):
         parser.add_argument(field,type=Path)
-    build(*(v.resolve() for v in vars(parser.parse_args()).values()))
+    parser.add_argument('--queries',action='store_true',
+                        help='instead use the existing two-buffer query path for four heads')
+    args=parser.parse_args()
+    build(args.root.resolve(),args.pool.resolve(),args.names.resolve(),args.out.resolve(),args.queries)
