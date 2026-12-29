@@ -1,0 +1,111 @@
+--- a/src/engine/loop_decode.cpp
++++ b/src/engine/loop_decode.cpp
+@@ -1535,5 +1535,6 @@
+                      "restored window requires calibrated INT8 page layout");
+         row_limit = std::min(16, pool.resident_pages / 514);
+-        if (active_decode_count == 8 && row_limit == 16) row_limit = 24;
++        static const bool wide = std::getenv("ESE_WIDE") != nullptr;
++        if (wide && active_decode_count == 8 && row_limit == 16) row_limit = 24;
+         SEPPIA_CHECK(row_limit >= active_decode_count, "insufficient resident rows");
+     }
+--- a/src/models/common/kv_resident.cpp
++++ b/src/models/common/kv_resident.cpp
+@@ -1,2 +1,3 @@
++#include <cstdlib>
+ namespace seppia {
+ inline thread_local unsigned long long cycle134=0;
+@@ -27,4 +28,5 @@
+ void preview134(const KvResidentCopy&, const SlotInput*, int, const int32_t*, int, const int32_t*, int, int, Stream);
+ void consume134(const KvResidentCopy&, Stream, bool);
++void demand86(const KvResidentCopy&, Stream);
+ }
+ namespace seppia::model {
+@@ -473,34 +475,14 @@
+     };
+     build_copy_runs(mirror_.layer_layout(layer), vram_k, vram_v, vram_aux, cp);
+-    static thread_local auto fork134=cuda::Event::create();
+-    static thread_local auto join134=cuda::Event::create();
+-    static thread_local unsigned long long prev134=0;
+-    static thread_local int expected134=-1;
+-    static thread_local const void* tag134=nullptr;
+-    const bool use=active134 && prev134==cycle134 && expected134==layer && tag134==m.used_bits;
+-    if(expected134>=0) join134.wait(compute_stream);
+-    expected134=-1;
+-    kernels::attn::consume134(cp,compute_stream,use);
+-    if(active134 && bucket_slots>0 && bucket_slots<=8 && selected_blocks && top_blocks>0 &&
+-       read_only_verify && layer+1<num_layers() && sparse_block_tokens_>0 && 16%sparse_block_tokens_==0) {
+-        auto next=cp;
+-        next.map=map(layer+1);
+-        build_copy_runs(mirror_.layer_layout(layer+1),vram_k,vram_v,vram_aux,next);
+-        std::size_t sum134=0;
+-        for(int i=0;i<next.num_runs;++i) sum134+=next.runs[i].copy_bytes;
+-        SEPPIA_CHECK(sum134>0 && sum134<=20480 && next.num_runs==cp.num_runs,
+-                     "preview134 unexpected page layout");
+-        for(int i=0;i<next.num_runs;++i)
+-            SEPPIA_CHECK(cp.runs[i].copy_bytes==next.runs[i].copy_bytes,"preview134 unequal planes");
+-        // The selector scratch will be reused on compute. Only the independent staging
+-        // copy runs on the side stream, after the compact candidate table is complete.
+-        kernels::attn::preview134(next,slots_dev,bucket_slots,block_tables,max_pages_per_slot,
+-                                    selected_blocks,top_blocks,16/sparse_block_tokens_,compute_stream);
+-        fork134.record(compute_stream);
+-        fork134.wait(copy_stream_.get());
+-        kernels::attn::preview134(next,nullptr,0,nullptr,0,nullptr,0,0,copy_stream_.get());
+-        join134.record(copy_stream_.get());
+-        expected134=layer+1;prev134=cycle134;tag134=next.map.used_bits;
+-    }
++    // Only exact demand on this stream. Map, miss ids, physical destination
++    // and the copy count are produced on device by the existing resolver.
++    static const bool warp = std::getenv("ESE_WARP") != nullptr;
++    static thread_local bool logged=false;
++    if (active134 && !logged) {
++        std::fprintf(stderr,"demand86 active warp=%d preview=0\n",int(warp));
++        logged=true;
++    }
++    if (active134 && warp) kernels::attn::demand86(cp,compute_stream);
++    else kernels::attn::consume134(cp,compute_stream,false);
+ }
+ 
+--- a/src/kernels/attn/kv_resident.cu
++++ b/src/kernels/attn/kv_resident.cu
+@@ -599,4 +599,17 @@
+     CUDA_CHECK(pdl_launch(kv_resident_copy_kernel<NRuns, k_copy_block>,
+                           dim3(static_cast<unsigned>(grid_ctas)), dim3(k_copy_block), 0, cu_stream,
++                          use_pdl, args.map.miss_count, args.map.miss_hpids, args.map.miss_vslots,
++                          args.d_chunks, args.slab_pages, flat,
++                          use ? args.map.used_bits+(args.map.resident_pages+31)/32 : static_cast<uint32_t*>(nullptr),
++                          args.map.reserved_max_pages,
++                          reinterpret_cast<unsigned long long*>(args.map.hit_count+3),0u));
++}
++template <int NRuns>
++void launch_warp86(const KvResidentCopy& args, int grid_ctas, cudaStream_t cu_stream,
++                   bool use_pdl, bool use) {
++    FlatRuns<NRuns> flat{};
++    for (int i = 0; i < NRuns; ++i) flat.run[i] = args.runs[i];
++    CUDA_CHECK(pdl_launch(kv_resident_copy_kernel<NRuns, 32>,
++                          dim3(static_cast<unsigned>(grid_ctas)), dim3(32), 0, cu_stream,
+                           use_pdl, args.map.miss_count, args.map.miss_hpids, args.map.miss_vslots,
+                           args.d_chunks, args.slab_pages, flat,
+@@ -805,4 +818,23 @@
+     SEPPIA_UNREACHABLE();
+ }
++void demand86(const KvResidentCopy& args,Stream stream) {
++    constexpr bool use = false;
++    validate_map(args.map, "attn::kv_resident_copy: invalid map");
++    SEPPIA_CHECK(args.d_chunks != nullptr && args.slab_pages > 0,
++                 "attn::kv_resident_copy: invalid host slab table");
++    SEPPIA_CHECK(args.num_runs >= 1 && args.num_runs <= k_kv_resident_max_runs,
++                 "attn::kv_resident_copy: invalid num_runs");
++    if (args.map.max_misses == 0) return;
++    const int want_ctas = 1024;
++    const int grid_ctas = std::max(1, std::min(want_ctas, args.map.max_misses));
++    auto cu_stream = static_cast<cudaStream_t>(stream);
++    const bool use_pdl = pdl_device_enabled();
++    switch (args.num_runs) {
++        case 1: launch_warp86<1>(args, grid_ctas, cu_stream, use_pdl,use); return;
++        case 2: launch_warp86<2>(args, grid_ctas, cu_stream, use_pdl,use); return;
++        case 3: launch_warp86<3>(args, grid_ctas, cu_stream, use_pdl,use); return;
++    }
++    SEPPIA_UNREACHABLE();
++}
+ 
+ void kv_resident_stage_prefill(const KvResidentStagePrefill& args, Stream stream) {

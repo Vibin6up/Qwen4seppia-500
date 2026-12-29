@@ -16,6 +16,8 @@ We assembled the single-stream experiment on top of [Sfumato AI’s Seppia](http
 
 All three rates include the wait for first text. The short tests used stock Seppia and a shared 128K pool. The long test used an experimental build and a 1,048,576-token pool with checkpoints in system RAM. The workloads have different scoring rules.
 
+[New 310 W Founders Edition comparison](DEMAND86.md) · 8 × 128K · **307.24 aggregate tok/s** · 62/64 checks
+
 ## Single-agent 2M and 3M experiments at 275 W
 
 One ASUS Turbo RTX 3090 processed **3,145,217 input tokens in a single request** using an INT8 KV mirror in host RAM. These synthetic probes exceed Qwen4's declared 1,048,576 positions. Each run checked three embedded records, a correction and exact edits. They do not establish general accuracy beyond the declared range.
@@ -60,6 +62,12 @@ The eight-agent result repeated at **427.83 tok/s**. An earlier [300 W schedulin
 [Cold loads, task results, memory use and test inputs](LONG-CONTEXT.md) · [Earlier PCIe comparison](PCIE.md)
 
 ## Long histories at 310 W
+
+**Eight simultaneous 128K agents reached 307.24 aggregate tok/s on one RTX 3090 Founders Edition.** WIDE-B averaged 39.35 tok/s per worker with 501 ms median time to first text on warm requests. All 32 follow-ups overlapped in groups of eight. It passed 40/40 long checks and 22/24 short checks, matching all 64 control answers. The two short Python failures remain.
+
+[310 W experiment and build instructions](DEMAND86.md) · [Four-run scorecard](results/demand86.csv)
+
+### Earlier queued histories at 310 W
 
 **We did it! Eight 128K agents on a single RTX 3090!** 🚀❤️
 

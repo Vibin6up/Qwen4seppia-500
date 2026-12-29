@@ -16,7 +16,9 @@ FILES = {
 }
 
 
-def trace(root, names, pool, out, pages=False, routes=False, union24=False):
+def trace(root, names, pool, out, pages=False, routes=False, union24=False, demand86=False):
+    if demand86:
+        union24=True
     os.environ['CUDA_VISIBLE_DEVICES']=''
     out.mkdir(parents=True)
     table=json.loads((root/'compile_commands.json').read_text())
@@ -39,6 +41,9 @@ def trace(root, names, pool, out, pages=False, routes=False, union24=False):
         dest.parent.mkdir(exist_ok=True,parents=True)
         shutil.copyfile(root.parent/'source/src'/file,dest)
     sp.run(['patch','--batch','--fuzz=0','-p1','-i',patch],cwd=out,check=True)
+    if demand86:
+        sp.run(['patch','--batch','--fuzz=0','-p1','-i',patch.with_name('demand86.patch')],
+               cwd=out,check=True)
     for file,archive in files.items():
         item,=[x for x in table if x['file'].endswith('/src/'+file)]
         obj=out/(Path(file).name+'.o')
@@ -81,10 +86,13 @@ def trace(root, names, pool, out, pages=False, routes=False, union24=False):
 
 if __name__=='__main__':
     ap=argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--union24',action='store_true')
+    mode=ap.add_mutually_exclusive_group()
+    mode.add_argument('--union24',action='store_true')
+    mode.add_argument('--demand86',action='store_true',
+                      help='Build the demand-only RESOLVE-B and WIDE-B executable')
     ap.add_argument('--routes',action='store_true')
     ap.add_argument('--pages',action='store_true')
     for arg in ('root','names','pool','out'):
         ap.add_argument(arg,type=Path)
     a=ap.parse_args()
-    trace(a.root.resolve(),a.names.resolve(),a.pool.resolve(),a.out.resolve(),a.pages,a.routes,a.union24)
+    trace(a.root.resolve(),a.names.resolve(),a.pool.resolve(),a.out.resolve(),a.pages,a.routes,a.union24,a.demand86)
